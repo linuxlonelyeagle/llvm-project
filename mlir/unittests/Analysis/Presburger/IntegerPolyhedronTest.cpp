@@ -11,10 +11,15 @@
 #include "mlir/Analysis/Presburger/IntegerRelation.h"
 #include "mlir/Analysis/Presburger/PWMAFunction.h"
 #include "mlir/Analysis/Presburger/Simplex.h"
+#include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Parser/Parser.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <numeric>
 #include <optional>
 
@@ -1498,4 +1503,188 @@ TEST(IntegerPolyhedronTest, truncateEqualityRegressionTest) {
   set.addEquality({1, 0});
   set.truncate(snapshot);
   EXPECT_EQ(set.getNumEqualities(), 0u);
+}
+
+/// Parses `mlirStr` into a module (top-level AffineScope) with the Affine
+/// dialect loaded and collects all `affine.for` ops in pre-order into `loops`.
+static OwningOpRef<ModuleOp>
+parseAffineLoops(MLIRContext &context, StringRef mlirStr,
+                 SmallVectorImpl<Operation *> &loops) {
+  context.getOrLoadDialect<affine::AffineDialect>();
+  context.allowUnregisteredDialects();
+  OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(mlirStr, &context);
+  if (module)
+    module->walk<WalkOrder::PreOrder>(
+        [&](affine::AffineForOp forOp) { loops.push_back(forOp); });
+  return module;
+}
+
+/// Parses a 2-loop nest from `mlirStr`, builds its index set, binds `symVals`
+/// to top-level symbol ops in IR order, and checks membership against
+/// `expected` over `iRange` x `jRange`.
+static void
+expectAffineMinMaxDomain(StringRef mlirStr, std::pair<int64_t, int64_t> iRange,
+                         std::pair<int64_t, int64_t> jRange,
+                         llvm::function_ref<bool(int64_t, int64_t)> expected,
+                         ArrayRef<int64_t> symVals = {}) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  SmallVector<Operation *, 4> loops;
+  OwningOpRef<ModuleOp> module = parseAffineLoops(context, mlirStr, loops);
+  ASSERT_TRUE(module);
+  ASSERT_EQ(loops.size(), 2u);
+  affine::FlatAffineValueConstraints domain;
+  ASSERT_TRUE(succeeded(affine::getIndexSet(loops, &domain)));
+  ASSERT_EQ(domain.getNumDimVars(), 2u);
+  ASSERT_EQ(domain.getNumSymbolVars(), symVals.size());
+
+  SmallVector<int64_t, 4> pt(domain.getNumDimAndSymbolVars(), 0);
+  size_t symIdx = 0;
+  for (Operation &op : *module->getBody()) {
+    // Only single-result operations can define the test symbols.
+    if (op.getNumResults() != 1)
+      continue;
+    unsigned pos = 0;
+    if (domain.findVar(op.getResult(0), &pos)) {
+      ASSERT_GE(pos, domain.getNumDimVars());
+      ASSERT_LT(symIdx, symVals.size());
+      pt[pos] = symVals[symIdx++];
+    }
+  }
+  ASSERT_EQ(symIdx, symVals.size());
+
+  for (int64_t i = iRange.first, endI = iRange.second; i <= endI; ++i)
+    for (int64_t j = jRange.first, endJ = jRange.second; j <= endJ; ++j) {
+      pt[0] = i;
+      pt[1] = j;
+      EXPECT_EQ(containsPointNoLocal(domain, pt), expected(i, j))
+          << "mismatch at (" << i << ", " << j << ")";
+    }
+}
+
+/// Parses a 2-loop nest from `mlirStr` and asserts that `getIndexSet` fails.
+static void expectAffineMinMaxFailure(StringRef mlirStr) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  SmallVector<Operation *, 4> loops;
+  OwningOpRef<ModuleOp> module = parseAffineLoops(context, mlirStr, loops);
+  ASSERT_TRUE(module);
+  ASSERT_EQ(loops.size(), 2u);
+  affine::FlatAffineValueConstraints domain;
+  EXPECT_TRUE(failed(affine::getIndexSet(loops, &domain)));
+}
+
+TEST(IntegerPolyhedronTest, affineMinMaxConjunctiveAndNegativeCoeff) {
+  // Conjunctive max LB and min UB with nesting and symbols (N = 2, M = 6).
+  expectAffineMinMaxDomain(
+      R"mlir(
+        %N = "test.sym"() : () -> index
+        %M = "test.sym"() : () -> index
+        affine.for %i = 0 to 6 {
+          %in = affine.max affine_map<(d0) -> (1, d0)>(%i)
+          %lb = affine.max affine_map<(d0, d1)[s0] -> (d0, d1 + s0)>(%in, %i)[%N]
+          %ub = affine.min affine_map<(d0)[s0] -> (d0 + 4, s0)>(%i)[%M]
+          affine.for %j = affine_map<(d0) -> (d0)>(%lb) to affine_map<(d0) -> (d0)>(%ub) {}
+        })mlir",
+      {-1, 6}, {-1, 7},
+      [](int64_t i, int64_t j) {
+        return i >= 0 && i < 6 && j >= std::max<int64_t>({1, i, i + 2}) &&
+               j < std::min<int64_t>(i + 4, 6);
+      },
+      /*symVals=*/{2, 6});
+
+  // Negative coeff flips max -> min in UB; pure-symbol max stays a symbol (=4).
+  expectAffineMinMaxDomain(
+      R"mlir(
+        %S0 = "test.sym"() : () -> index
+        %S1 = "test.sym"() : () -> index
+        %sm = affine.max affine_map<()[s0, s1] -> (s0, s1)>()[%S0, %S1]
+        affine.for %i = 0 to 5 {
+          %m = affine.max affine_map<(d0) -> (1, d0)>(%i)
+          affine.for %j = 0 to min affine_map<(d0)[s0] -> (6 - d0, s0)>(%m)[%sm] {}
+        })mlir",
+      {0, 4}, {-1, 6},
+      [](int64_t i, int64_t j) {
+        return j >= 0 && j < std::min<int64_t>(6 - std::max<int64_t>(1, i), 4);
+      },
+      /*symVals=*/{4});
+}
+
+TEST(IntegerPolyhedronTest, affineMinMaxOppositeDirectionAndTile) {
+  // Opposite-direction UB < max(0, i - 1) simplifies to j < i - 1 with j >= 0.
+  expectAffineMinMaxDomain(
+      R"mlir(
+        affine.for %i = 0 to 6 {
+          %ub = affine.max affine_map<(d0) -> (0, d0 - 1)>(%i)
+          affine.for %j = 0 to affine_map<(d0) -> (d0)>(%ub) {}
+        })mlir",
+      {-1, 6}, {-1, 6}, [](int64_t i, int64_t j) {
+        return i >= 0 && i < 6 && j >= 0 && j < std::max<int64_t>(0, i - 1);
+      });
+
+  // Initial tile example: max inside UB min simplified via LB i >= 4 * tile.
+  expectAffineMinMaxDomain(
+      R"mlir(
+        affine.for %t = 0 to 3 {
+          %cut = affine.max affine_map<(d0) -> (3, d0 * 4)>(%t)
+          affine.for %i = max affine_map<(d0) -> (1, d0 * 4)>(%t)
+                        to min affine_map<(d0, d1) -> (4, d0 * 4 + 4, d1)>(%t, %cut) {}
+        })mlir",
+      {0, 2}, {0, 12}, [](int64_t t, int64_t i) {
+        return i >= std::max<int64_t>(1, t * 4) &&
+               i < std::min<int64_t>(
+                       {4, t * 4 + 4, std::max<int64_t>(3, t * 4)});
+      });
+
+  // Opposite-direction LB >= min(4, i) with UB j < 4 requires UB-first retry.
+  expectAffineMinMaxDomain(
+      R"mlir(
+        affine.for %i = 0 to 6 {
+          %lb = affine.min affine_map<(d0) -> (4, d0)>(%i)
+          affine.for %j = affine_map<(d0) -> (d0)>(%lb) to 4 {}
+        })mlir",
+      {0, 5}, {-1, 6}, [](int64_t i, int64_t j) {
+        return j >= std::min<int64_t>(4, i) && j < 4;
+      });
+}
+
+TEST(IntegerPolyhedronTest, affineMinMaxFailureAndRollback) {
+  // Non-convex opposite-direction UB < max(2, i) and non-monotonic mod fail.
+  expectAffineMinMaxFailure(R"mlir(
+    affine.for %i = 0 to 6 {
+      %ub = affine.max affine_map<(d0) -> (2, d0)>(%i)
+      affine.for %j = 0 to affine_map<(d0) -> (d0)>(%ub) {}
+    })mlir");
+  expectAffineMinMaxFailure(R"mlir(
+    affine.for %i = 0 to 6 {
+      %m = affine.max affine_map<(d0) -> (0, d0)>(%i)
+      affine.for %j = affine_map<(d0) -> (d0 mod 2)>(%m) to 4 {}
+    })mlir");
+
+  // Direct addBound failure must roll back all added constraints/variables.
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  SmallVector<Operation *, 4> loops;
+  OwningOpRef<ModuleOp> module = parseAffineLoops(context,
+                                                  R"mlir(
+        affine.for %i = 0 to 6 {
+          %ub = affine.max affine_map<(d0) -> (2, d0)>(%i)
+          affine.for %j = 0 to min affine_map<(d0, d1) -> (5, d1)>(%i, %ub) {}
+        })mlir",
+                                                  loops);
+  ASSERT_TRUE(module);
+  ASSERT_EQ(loops.size(), 2u);
+  auto outer = cast<affine::AffineForOp>(loops[0]);
+  auto inner = cast<affine::AffineForOp>(loops[1]);
+  affine::FlatAffineValueConstraints cst;
+  cst.appendDimVar({outer.getInductionVar(), inner.getInductionVar()});
+  ASSERT_TRUE(succeeded(cst.addAffineForOpDomain(outer)));
+  cst.addBound(BoundType::LB, /*pos=*/1, /*value=*/0);
+
+  unsigned ineqs = cst.getNumInequalities(), eqs = cst.getNumEqualities();
+  unsigned dims = cst.getNumDimVars(), syms = cst.getNumSymbolVars();
+  EXPECT_TRUE(
+      failed(cst.addBound(BoundType::UB, /*pos=*/1, inner.getUpperBoundMap(),
+                          inner.getUpperBoundOperands())));
+  EXPECT_EQ(cst.getNumInequalities(), ineqs);
+  EXPECT_EQ(cst.getNumEqualities(), eqs);
+  EXPECT_EQ(cst.getNumDimVars(), dims);
+  EXPECT_EQ(cst.getNumSymbolVars(), syms);
 }

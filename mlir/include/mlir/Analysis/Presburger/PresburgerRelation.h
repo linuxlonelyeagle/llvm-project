@@ -127,6 +127,21 @@ public:
   /// iff there exists b such that (a, b) is in `this` and, (b, c) is in rel.
   void compose(const PresburgerRelation &rel);
 
+  /// Merge and align symbol variables of `this` and `other` with respect to
+  /// identifiers. After this operation the symbol variables of both relations
+  /// (including their top-level spaces and all disjuncts) have the same
+  /// identifiers in the same order. If neither relation uses identifiers,
+  /// symbols are matched positionally and their counts must match.
+  void mergeAndAlignSymbols(PresburgerRelation &other);
+
+  /// Given a relation `other: (A -> B)`, merge and align symbol variables of
+  /// `this` and `other` and compose `other` with `this: (B -> C)`. The
+  /// resulting relation represents tuples of the form `A -> C`, preserving
+  /// domain identifiers of `other`, range identifiers of `this`, and the merged
+  /// symbol identifiers on both the top-level space and each disjunct. If
+  /// neither relation uses identifiers, symbols are matched positionally.
+  void mergeAndCompose(const PresburgerRelation &other);
+
   /// Apply the domain of given relation `rel` to `this` relation.
   ///
   /// Formally, R1.applyDomain(R2) = R2.inverse().compose(R1).

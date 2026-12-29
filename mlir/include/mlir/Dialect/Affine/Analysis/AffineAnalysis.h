@@ -24,6 +24,11 @@
 namespace mlir {
 class Operation;
 
+namespace presburger {
+class PresburgerRelation;
+class PresburgerSet;
+} // namespace presburger
+
 namespace affine {
 class AffineApplyOp;
 class AffineForOp;
@@ -78,6 +83,13 @@ void getReachableAffineApplyOps(ArrayRef<Value> operands,
 LogicalResult getIndexSet(MutableArrayRef<Operation *> ops,
                           FlatAffineValueConstraints *domain);
 
+/// Builds a PresburgerSet representing the iteration domain for `ops` (which
+/// may contain AffineForOp, AffineIfOp, and AffineParallelOp), supporting
+/// piecewise/non-convex bounds as a union of polyhedra. Returns failure for
+/// unsupported cases.
+LogicalResult getIndexSet(MutableArrayRef<Operation *> ops,
+                          presburger::PresburgerSet &domain);
+
 /// Encapsulates a memref load or store access information.
 struct MemRefAccess {
   Value memref;
@@ -117,6 +129,11 @@ struct MemRefAccess {
   /// Returns failure for yet unimplemented/unsupported cases (see docs of
   /// mlir::getIndexSet and mlir::getRelationFromMap for these cases).
   LogicalResult getAccessRelation(presburger::IntegerRelation &accessRel) const;
+
+  /// Creates a piecewise access relation as a PresburgerRelation for the
+  /// access, supporting non-convex bounds and min/max subscript expressions.
+  /// Returns failure for unsupported cases.
+  LogicalResult getAccessRelation(presburger::PresburgerRelation &rel) const;
 
   /// Populates 'accessMap' with composition of AffineApplyOps reachable from
   /// 'indices'.
@@ -187,6 +204,13 @@ LogicalResult getAccessRelation(const AffineValueMap &accessValueMap,
                                 const FlatAffineValueConstraints &domain,
                                 presburger::IntegerRelation &rel);
 
+/// Builds in `rel` the piecewise access relation of an access that reads or
+/// writes `accessValueMap` over the iteration `domain`, supporting non-convex
+/// min/max subscript expressions. Returns failure for unsupported cases.
+LogicalResult getAccessRelation(const AffineValueMap &accessValueMap,
+                                const FlatAffineValueConstraints &domain,
+                                presburger::PresburgerRelation &rel);
+
 /// Checks whether the accesses two relations describe touch the same element,
 /// i.e. whether there is a dependence between them carried at `loopDepth`.
 /// This is `checkMemrefAccessDependence` from the point where it has nothing
@@ -205,6 +229,19 @@ LogicalResult getAccessRelation(const AffineValueMap &accessValueMap,
 DependenceResult checkAccessDependence(
     presburger::IntegerRelation &&srcRel, presburger::IntegerRelation &&dstRel,
     unsigned loopDepth,
+    FlatAffineValueConstraints *dependenceConstraints = nullptr,
+    SmallVector<DependenceComponent, 2> *dependenceComponents = nullptr);
+
+/// Checks whether the accesses described by two PresburgerRelations touch the
+/// same element at `loopDepth` by examining all source/destination disjunct
+/// pairs (including cross-branch pairs). Returns 'NoDependence' if every pair
+/// is proved empty, 'HasDependence' if any pair has a dependence, and
+/// 'Failure' if analysis fails or if `dependenceConstraints` is requested but
+/// the union of non-empty dependence polyhedra cannot be represented as a
+/// single FlatAffineValueConstraints.
+DependenceResult checkAccessDependence(
+    const presburger::PresburgerRelation &srcRel,
+    const presburger::PresburgerRelation &dstRel, unsigned loopDepth,
     FlatAffineValueConstraints *dependenceConstraints = nullptr,
     SmallVector<DependenceComponent, 2> *dependenceComponents = nullptr);
 

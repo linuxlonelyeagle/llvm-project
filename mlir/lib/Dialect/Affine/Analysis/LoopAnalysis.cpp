@@ -518,12 +518,16 @@ bool mlir::affine::isTilingValid(ArrayRef<AffineForOp> loops) {
             srcAccess, dstAccess, d, /*dependenceConstraints=*/nullptr,
             &depComps);
 
+        // Conservatively reject tiling if dependence analysis fails.
+        if (result.value == DependenceResult::Failure)
+          return false;
+
         // Skip if there is no dependence in this case.
-        if (!hasDependence(result))
+        if (noDependence(result))
           continue;
 
-        // Check whether there is any negative direction vector in the
-        // dependence components found above, which means that dependence is
+        // Check whether there is any negative or unknown lower bound in the
+        // dependence components found above, which means that dependence may be
         // violated by the default hyper-rect tiling method.
         LDBG() << "Checking whether tiling legality violated "
                << "for dependence at depth: " << Twine(d) << " between:"
@@ -532,12 +536,10 @@ bool mlir::affine::isTilingValid(ArrayRef<AffineForOp> loops) {
                << OpWithFlags(dstAccess.opInst,
                               OpPrintingFlags().skipRegions());
         for (const DependenceComponent &depComp : depComps) {
-          if (depComp.lb.has_value() && depComp.ub.has_value() &&
-              *depComp.lb < *depComp.ub && *depComp.ub < 0) {
-            LDBG() << "Dependence component lb = " << Twine(*depComp.lb)
-                   << " ub = " << Twine(*depComp.ub)
-                   << " is negative  at depth: " << Twine(d)
-                   << " and thus violates the legality rule.";
+          if (!depComp.lb.has_value() || *depComp.lb < 0) {
+            LDBG() << "Dependence component has unknown or negative lower "
+                      "bound at depth: "
+                   << Twine(d) << " and thus violates the legality rule.";
             return false;
           }
         }

@@ -18,6 +18,7 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/Support/LLVM.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -79,6 +80,49 @@ FlatAffineValueConstraints::addInductionVarOrTerminalSymbol(Value val) {
   return success();
 }
 
+/// Add a bound and report whether it required min/max expansion.
+static LogicalResult addBoundImpl(FlatAffineValueConstraints &cst,
+                                  BoundType type, unsigned &pos,
+                                  AffineMap boundMap, ValueRange boundOperands,
+                                  bool *usedMinMax = nullptr);
+
+/// Adds a lower/upper bound pair for `pos`. If a lower bound that expands
+/// affine.min/max fails, retries by adding the upper bound first on a clean
+/// copy so disjunctive lower bounds can leverage the upper bound.
+static LogicalResult addBoundPair(FlatAffineValueConstraints &cst, unsigned pos,
+                                  AffineMap lbMap, ValueRange lbOperands,
+                                  AffineMap ubMap, ValueRange ubOperands) {
+  auto addOne = [](FlatAffineValueConstraints &target, BoundType type,
+                   unsigned &targetPos, AffineMap map, ValueRange operands,
+                   bool *usedMinMax = nullptr) -> LogicalResult {
+    if (map.isSingleConstant()) {
+      int64_t val = map.getSingleConstantResult();
+      target.addBound(type, targetPos, type == BoundType::UB ? val - 1 : val);
+      return success();
+    }
+    return addBoundImpl(target, type, targetPos, map, operands, usedMinMax);
+  };
+
+  unsigned curPos = pos;
+  bool lbUsedMinMax = false;
+  if (succeeded(
+          addOne(cst, BoundType::LB, curPos, lbMap, lbOperands, &lbUsedMinMax)))
+    return addOne(cst, BoundType::UB, curPos, ubMap, ubOperands);
+
+  // Only retry when LB failed inside min/max expansion, where `cst` is clean.
+  if (!lbUsedMinMax)
+    return failure();
+
+  FlatAffineValueConstraints retry = cst;
+  curPos = pos;
+  if (failed(addOne(retry, BoundType::UB, curPos, ubMap, ubOperands)))
+    return failure();
+  if (failed(addOne(retry, BoundType::LB, curPos, lbMap, lbOperands)))
+    return failure();
+  cst = std::move(retry);
+  return success();
+}
+
 LogicalResult
 FlatAffineValueConstraints::addAffineForOpDomain(AffineForOp forOp) {
   unsigned pos;
@@ -113,22 +157,9 @@ FlatAffineValueConstraints::addAffineForOpDomain(AffineForOp forOp) {
     }
   }
 
-  if (forOp.hasConstantLowerBound()) {
-    addBound(BoundType::LB, pos, forOp.getConstantLowerBound());
-  } else {
-    // Non-constant lower bound case.
-    if (failed(addBound(BoundType::LB, pos, forOp.getLowerBoundMap(),
-                        forOp.getLowerBoundOperands())))
-      return failure();
-  }
-
-  if (forOp.hasConstantUpperBound()) {
-    addBound(BoundType::UB, pos, forOp.getConstantUpperBound() - 1);
-    return success();
-  }
-  // Non-constant upper bound case.
-  return addBound(BoundType::UB, pos, forOp.getUpperBoundMap(),
-                  forOp.getUpperBoundOperands());
+  return addBoundPair(*this, pos, forOp.getLowerBoundMap(),
+                      forOp.getLowerBoundOperands(), forOp.getUpperBoundMap(),
+                      forOp.getUpperBoundOperands());
 }
 
 LogicalResult FlatAffineValueConstraints::addAffineParallelOpDomain(
@@ -140,19 +171,10 @@ LogicalResult FlatAffineValueConstraints::addAffineParallelOpDomain(
       assert(false && "variable expected for the IV value");
       return failure();
     }
-
-    AffineMap lowerBound = parallelOp.getLowerBoundMap(ivPos);
-    if (lowerBound.isSingleConstant())
-      addBound(BoundType::LB, pos, lowerBound.getSingleConstantResult());
-    else if (failed(addBound(BoundType::LB, pos, lowerBound,
-                             parallelOp.getLowerBoundsOperands())))
-      return failure();
-
-    auto upperBound = parallelOp.getUpperBoundMap(ivPos);
-    if (upperBound.isSingleConstant())
-      addBound(BoundType::UB, pos, upperBound.getSingleConstantResult() - 1);
-    else if (failed(addBound(BoundType::UB, pos, upperBound,
-                             parallelOp.getUpperBoundsOperands())))
+    if (failed(addBoundPair(*this, pos, parallelOp.getLowerBoundMap(ivPos),
+                            parallelOp.getLowerBoundsOperands(),
+                            parallelOp.getUpperBoundMap(ivPos),
+                            parallelOp.getUpperBoundsOperands())))
       return failure();
     ++ivPos;
   }
@@ -231,21 +253,360 @@ void FlatAffineValueConstraints::addAffineIfOpDomain(AffineIfOp ifOp) {
   append(*cst);
 }
 
-LogicalResult FlatAffineValueConstraints::addBound(BoundType type, unsigned pos,
-                                                   AffineMap boundMap,
-                                                   ValueRange boundOperands) {
-  // Fully compose map and operands; canonicalize and simplify so that we
-  // transitively get to terminal symbols or loop IVs.
-  auto map = boundMap;
-  SmallVector<Value, 4> operands(boundOperands.begin(), boundOperands.end());
+namespace {
+/// Limit the recursion depth for nested min/max definitions.
+constexpr unsigned kMaxMinMaxExpansionDepth = 16;
+
+/// Bound the number of expansions and candidate comparisons per bound.
+constexpr unsigned kMaxMinMaxExpansions = 128;
+
+/// Limit the number of alternatives that need pairwise containment checks.
+constexpr unsigned kMaxDisjunctiveBranches = 16;
+
+/// An affine bound and its SSA operands in dimension and symbol order.
+struct BoundExpr {
+  AffineMap map;
+  SmallVector<Value, 4> operands;
+};
+
+/// A min/max operand and the way its alternatives constrain the bound.
+struct ExpansionCandidate {
+  unsigned operandIdx = 0;
+  BoundExpr sub;
+  bool isConjunctive = false;
+};
+} // namespace
+
+/// Computes monotonicity of `expr` w.r.t. `target`: 0 = constant, +1 =
+/// non-decreasing, -1 = non-increasing, std::nullopt = unknown.
+static std::optional<int> getExprMonotonicity(AffineExpr expr,
+                                              AffineExpr target) {
+  if (expr == target)
+    return 1;
+  AffineBinaryOpExpr bin = dyn_cast<AffineBinaryOpExpr>(expr);
+  if (!bin)
+    return 0;
+
+  std::optional<int> lhs = getExprMonotonicity(bin.getLHS(), target);
+  std::optional<int> rhs = getExprMonotonicity(bin.getRHS(), target);
+  if (lhs == 0 && rhs == 0)
+    return 0;
+
+  switch (expr.getKind()) {
+  case AffineExprKind::Add:
+    if (lhs == 0)
+      return rhs;
+    if (rhs == 0)
+      return lhs;
+    return (lhs && lhs == rhs) ? lhs : std::nullopt;
+  case AffineExprKind::Mul:
+    if (AffineConstantExpr cst = dyn_cast<AffineConstantExpr>(bin.getLHS())) {
+      int64_t val = cst.getValue();
+      if (val == 0)
+        return 0;
+      return rhs ? std::optional<int>(val > 0 ? *rhs : -*rhs) : std::nullopt;
+    }
+    if (AffineConstantExpr cst = dyn_cast<AffineConstantExpr>(bin.getRHS())) {
+      int64_t val = cst.getValue();
+      if (val == 0)
+        return 0;
+      return lhs ? std::optional<int>(val > 0 ? *lhs : -*lhs) : std::nullopt;
+    }
+    return std::nullopt;
+  case AffineExprKind::FloorDiv:
+  case AffineExprKind::CeilDiv:
+    if (rhs == 0) {
+      if (AffineConstantExpr cst = dyn_cast<AffineConstantExpr>(bin.getRHS());
+          cst && cst.getValue() > 0)
+        return lhs;
+    }
+    return std::nullopt;
+  default:
+    return std::nullopt;
+  }
+}
+
+/// Fully composes, simplifies, and canonicalizes `map` and `operands`.
+static void composeAndSimplifyMap(AffineMap &map,
+                                  SmallVectorImpl<Value> &operands) {
   fullyComposeAffineMapAndOperands(&map, &operands);
   map = simplifyAffineMap(map);
   canonicalizeMapAndOperands(&map, &operands);
+}
+
+/// Returns true if `val` is a non-symbolic affine.min/max not yet in `cst`.
+/// Checks the defining op first so normal operands skip `cst`/`isValidSymbol`.
+static bool isExpandableMinMax(Value val,
+                               const FlatAffineValueConstraints &cst) {
+  return isa_and_nonnull<AffineMinOp, AffineMaxOp>(val.getDefiningOp()) &&
+         !cst.containsVar(val) && !isValidSymbol(val);
+}
+
+/// Adds a precomposed bound without expandable min/max operands, updating `pos`
+/// if appending dimension variables shifted symbol/local positions.
+static LogicalResult addSimpleBound(FlatAffineValueConstraints &cst,
+                                    BoundType type, unsigned &pos,
+                                    AffineMap map, ArrayRef<Value> operands) {
+  unsigned oldNumDims = cst.getNumDimVars();
   for (Value operand : operands) {
-    if (failed(addInductionVarOrTerminalSymbol(operand)))
+    if (failed(cst.addInductionVarOrTerminalSymbol(operand)))
       return failure();
   }
-  return addBound(type, pos, computeAlignedMap(map, operands));
+  if (pos >= oldNumDims)
+    pos += cst.getNumDimVars() - oldNumDims;
+  return cst.addBound(type, pos, cst.computeAlignedMap(map, operands));
+}
+
+/// Substitutes `operandIdx` of single-result `singleMap` with `branchIdx` of
+/// `sub.map`, aligning dims/symbols and composing the resulting bound.
+static BoundExpr substituteBranch(AffineMap singleMap,
+                                  ArrayRef<Value> singleOperands,
+                                  unsigned operandIdx, const BoundExpr &sub,
+                                  unsigned branchIdx) {
+  unsigned numDims = singleMap.getNumDims();
+  unsigned numSyms = singleMap.getNumSymbols();
+  unsigned subDims = sub.map.getNumDims();
+  unsigned subSyms = sub.map.getNumSymbols();
+  MLIRContext *ctx = singleMap.getContext();
+
+  AffineExpr target = operandIdx < numDims
+                          ? getAffineDimExpr(operandIdx, ctx)
+                          : getAffineSymbolExpr(operandIdx - numDims, ctx);
+  AffineExpr branch = sub.map.getResult(branchIdx)
+                          .shiftDims(subDims, numDims)
+                          .shiftSymbols(subSyms, numSyms);
+  BoundExpr out;
+  out.map = AffineMap::get(numDims + subDims, numSyms + subSyms,
+                           singleMap.getResult(0).replace(target, branch), ctx);
+  out.operands.reserve(numDims + subDims + numSyms + subSyms);
+  out.operands.append(singleOperands.begin(), singleOperands.begin() + numDims);
+  out.operands.append(sub.operands.begin(), sub.operands.begin() + subDims);
+  out.operands.append(singleOperands.begin() + numDims, singleOperands.end());
+  out.operands.append(sub.operands.begin() + subDims, sub.operands.end());
+  composeAndSimplifyMap(out.map, out.operands);
+  return out;
+}
+
+/// Picks an expandable affine.min/max operand from single-result `singleMap`,
+/// preferring single-result or conjunctive expansions over disjunctive ones.
+static std::optional<ExpansionCandidate>
+selectExpansionCandidate(AffineMap singleMap, ArrayRef<Value> operands,
+                         BoundType type,
+                         const FlatAffineValueConstraints &cst) {
+  AffineExpr expr = singleMap.getResult(0);
+  unsigned numDims = singleMap.getNumDims();
+  MLIRContext *ctx = singleMap.getContext();
+  std::optional<ExpansionCandidate> fallback;
+
+  for (unsigned i = 0, e = operands.size(); i < e; ++i) {
+    if (!isExpandableMinMax(operands[i], cst))
+      continue;
+    Operation *defOp = operands[i].getDefiningOp();
+    BoundExpr sub{
+        isa<AffineMinOp>(defOp) ? cast<AffineMinOp>(defOp).getAffineMap()
+                                : cast<AffineMaxOp>(defOp).getAffineMap(),
+        SmallVector<Value, 4>(defOp->operand_begin(), defOp->operand_end())};
+    composeAndSimplifyMap(sub.map, sub.operands);
+
+    if (sub.map.getNumResults() == 0)
+      return std::nullopt;
+    if (sub.map.getNumResults() == 1)
+      return ExpansionCandidate{i, std::move(sub), /*isConjunctive=*/true};
+    if (type == BoundType::EQ)
+      continue;
+
+    AffineExpr target = i < numDims ? getAffineDimExpr(i, ctx)
+                                    : getAffineSymbolExpr(i - numDims, ctx);
+    std::optional<int> mono = getExprMonotonicity(expr, target);
+    if (!mono || *mono == 0)
+      continue;
+
+    bool isEffectiveMax = isa<AffineMaxOp>(defOp) ? (*mono > 0) : (*mono < 0);
+    bool isConjunctive = (type == BoundType::LB) == isEffectiveMax;
+    if (isConjunctive)
+      return ExpansionCandidate{i, std::move(sub), /*isConjunctive=*/true};
+    if (!fallback)
+      fallback = ExpansionCandidate{i, std::move(sub), /*isConjunctive=*/false};
+  }
+  return fallback;
+}
+
+/// Recursively expands non-symbol affine.min/max operands in precomposed
+/// `(map, operands)`: conjunctive bounds expand directly, while disjunctive
+/// bounds succeed only when exact single-branch equivalence is proven in `cst`.
+static LogicalResult
+addBoundWithMinMaxExpansion(FlatAffineValueConstraints &cst, BoundType type,
+                            unsigned &pos, AffineMap map,
+                            ArrayRef<Value> operands, unsigned depth,
+                            unsigned &remainingBudget) {
+  if (!llvm::any_of(operands,
+                    [&](Value v) { return isExpandableMinMax(v, cst); }))
+    return addSimpleBound(cst, type, pos, map, operands);
+
+  unsigned numResults = map.getNumResults();
+  if (numResults == 0)
+    return success();
+
+  // Add ordinary bounds first. They can rule out alternatives when a
+  // remaining bound uses min/max in the opposite direction.
+  if (numResults > 1) {
+    // Equality requires a single result.
+    if (type == BoundType::EQ)
+      return failure();
+
+    // Bound the number of result expressions we have to inspect.
+    if (numResults > remainingBudget)
+      return failure();
+
+    unsigned numDims = map.getNumDims();
+    SmallVector<unsigned, 4> expandableIdxs, simplePos, complexPos;
+    for (unsigned i = 0, e = operands.size(); i < e; ++i)
+      if (isExpandableMinMax(operands[i], cst))
+        expandableIdxs.push_back(i);
+    for (unsigned r = 0; r < numResults; ++r) {
+      AffineExpr res = map.getResult(r);
+      bool usesExpandable = llvm::any_of(expandableIdxs, [&](unsigned i) {
+        return i < numDims ? res.isFunctionOfDim(i)
+                           : res.isFunctionOfSymbol(i - numDims);
+      });
+      (usesExpandable ? complexPos : simplePos).push_back(r);
+    }
+
+    if (!simplePos.empty()) {
+      AffineMap simpleMap = map.getSubMap(simplePos);
+      SmallVector<Value, 4> simpleOperands(operands.begin(), operands.end());
+      canonicalizeMapAndOperands(&simpleMap, &simpleOperands);
+      if (failed(addSimpleBound(cst, type, pos, simpleMap, simpleOperands)))
+        return failure();
+    }
+    for (unsigned r : complexPos) {
+      AffineMap sliceMap = map.getSliceMap(r, 1);
+      SmallVector<Value, 4> sliceOperands(operands.begin(), operands.end());
+      composeAndSimplifyMap(sliceMap, sliceOperands);
+      if (failed(addBoundWithMinMaxExpansion(
+              cst, type, pos, sliceMap, sliceOperands, depth, remainingBudget)))
+        return failure();
+    }
+    return success();
+  }
+
+  // Limit the length of a single chain of nested definitions.
+  if (depth >= kMaxMinMaxExpansionDepth)
+    return failure();
+
+  // Sibling expansions share the same budget.
+  if (remainingBudget == 0)
+    return failure();
+
+  std::optional<ExpansionCandidate> selected =
+      selectExpansionCandidate(map, operands, type, cst);
+  if (!selected)
+    return failure();
+
+  unsigned numBranches = selected->sub.map.getNumResults();
+  if (numBranches > remainingBudget)
+    return failure();
+  --remainingBudget;
+
+  if (selected->isConjunctive) {
+    for (unsigned b = 0; b < numBranches; ++b) {
+      BoundExpr branch = substituteBranch(map, operands, selected->operandIdx,
+                                          selected->sub, b);
+      if (failed(addBoundWithMinMaxExpansion(cst, type, pos, branch.map,
+                                             branch.operands, depth + 1,
+                                             remainingBudget)))
+        return failure();
+    }
+    return success();
+  }
+
+  if (numBranches > kMaxDisjunctiveBranches)
+    return failure();
+
+  // Disjunctive case: D && (C_0 || ... || C_{k-1}) equals D && C_j iff for
+  // every i != j, (D && !C_j && C_i) has no integer solutions.
+  SmallVector<BoundExpr, 4> branches;
+  branches.reserve(numBranches);
+  for (unsigned b = 0; b < numBranches; ++b)
+    branches.push_back(substituteBranch(map, operands, selected->operandIdx,
+                                        selected->sub, b));
+
+  BoundType negType = (type == BoundType::UB) ? BoundType::LB : BoundType::UB;
+  for (unsigned cand = 0; cand < numBranches; ++cand) {
+    FlatAffineValueConstraints negCandCst = cst;
+    unsigned negPos = pos;
+    if (failed(addBoundWithMinMaxExpansion(
+            negCandCst, negType, negPos, branches[cand].map,
+            branches[cand].operands, depth + 1, remainingBudget)))
+      continue;
+
+    bool subsumesAll = true;
+    if (!negCandCst.isIntegerEmpty()) {
+      for (unsigned other = 0; other < numBranches; ++other) {
+        if (other == cand)
+          continue;
+        if (remainingBudget == 0)
+          return failure();
+        --remainingBudget;
+        FlatAffineValueConstraints testCst = negCandCst;
+        unsigned testPos = negPos;
+        if (failed(addBoundWithMinMaxExpansion(
+                testCst, type, testPos, branches[other].map,
+                branches[other].operands, depth + 1, remainingBudget)) ||
+            !testCst.isIntegerEmpty()) {
+          subsumesAll = false;
+          break;
+        }
+      }
+    }
+
+    if (subsumesAll) {
+      FlatAffineValueConstraints candCst = cst;
+      unsigned candPos = pos;
+      if (succeeded(addBoundWithMinMaxExpansion(
+              candCst, type, candPos, branches[cand].map,
+              branches[cand].operands, depth + 1, remainingBudget))) {
+        cst = std::move(candCst);
+        pos = candPos;
+        return success();
+      }
+    }
+  }
+  return failure();
+}
+
+/// Composes `boundMap` and `boundOperands` and adds the bound to `cst`, using
+/// a clean copy only when expandable affine.min/max operands are present.
+static LogicalResult addBoundImpl(FlatAffineValueConstraints &cst,
+                                  BoundType type, unsigned &pos,
+                                  AffineMap boundMap, ValueRange boundOperands,
+                                  bool *usedMinMax) {
+  AffineMap map = boundMap;
+  SmallVector<Value, 4> operands(boundOperands.begin(), boundOperands.end());
+  composeAndSimplifyMap(map, operands);
+
+  if (!llvm::any_of(operands,
+                    [&](Value v) { return isExpandableMinMax(v, cst); }))
+    return addSimpleBound(cst, type, pos, map, operands);
+
+  if (usedMinMax)
+    *usedMinMax = true;
+  FlatAffineValueConstraints working = cst;
+  unsigned workingPos = pos;
+  unsigned remainingBudget = kMaxMinMaxExpansions;
+  if (failed(addBoundWithMinMaxExpansion(working, type, workingPos, map,
+                                         operands, /*depth=*/0,
+                                         remainingBudget)))
+    return failure();
+  cst = std::move(working);
+  pos = workingPos;
+  return success();
+}
+
+LogicalResult FlatAffineValueConstraints::addBound(BoundType type, unsigned pos,
+                                                   AffineMap boundMap,
+                                                   ValueRange boundOperands) {
+  return addBoundImpl(*this, type, pos, boundMap, boundOperands);
 }
 
 // Adds slice lower bounds represented by lower bounds in 'lbMaps' and upper

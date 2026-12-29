@@ -13,6 +13,7 @@
 
 #include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
 #include "mlir/Analysis/Presburger/IntegerRelation.h"
+#include "mlir/Analysis/Presburger/PresburgerRelation.h"
 #include "mlir/Analysis/Presburger/PresburgerSpace.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
@@ -677,22 +678,56 @@ DependenceResult mlir::affine::checkMemrefAccessDependence(
   if (!getCommonBlockInAffineScope(srcAccess.opInst, dstAccess.opInst))
     return DependenceResult::Failure;
 
-  // Create access relation from each MemRefAccess.
+  // Create access relation from each MemRefAccess. Keep the single-relation
+  // fast path when both accesses are representable as an IntegerRelation, and
+  // fall back to piecewise PresburgerRelations otherwise.
   PresburgerSpace space = PresburgerSpace::getRelationSpace();
   IntegerRelation srcRel(space), dstRel(space);
-  if (failed(srcAccess.getAccessRelation(srcRel)))
-    return DependenceResult::Failure;
-  if (failed(dstAccess.getAccessRelation(dstRel)))
-    return DependenceResult::Failure;
+  bool hasSrcSingle = succeeded(srcAccess.getAccessRelation(srcRel));
+  bool hasDstSingle =
+      hasSrcSingle && succeeded(dstAccess.getAccessRelation(dstRel));
+  if (hasSrcSingle && hasDstSingle) {
+    FlatAffineValueConstraints srcDomain(srcRel.getDomainSet());
+    FlatAffineValueConstraints dstDomain(dstRel.getDomainSet());
 
-  FlatAffineValueConstraints srcDomain(srcRel.getDomainSet());
-  FlatAffineValueConstraints dstDomain(dstRel.getDomainSet());
+    // Return 'NoDependence' if loopDepth > numCommonLoops and if the ancestor
+    // operation of 'srcAccess' does not properly dominate the ancestor
+    // operation of 'dstAccess' in the same common operation block.
+    // Note: this check is skipped if 'allowRAR' is true, because RAR deps
+    // can exist irrespective of lexicographic ordering b/w src and dst.
+    unsigned numCommonLoops = getNumCommonLoops(srcDomain, dstDomain);
+    assert(loopDepth <= numCommonLoops + 1 && "Invalid depth");
+    if (!allowRAR && loopDepth > numCommonLoops &&
+        !srcAppearsBeforeDstInAncestralBlock(srcAccess, dstAccess)) {
+      return DependenceResult::NoDependence;
+    }
 
-  // Return 'NoDependence' if loopDepth > numCommonLoops and if the ancestor
-  // operation of 'srcAccess' does not properly dominate the ancestor
-  // operation of 'dstAccess' in the same common operation block.
-  // Note: this check is skipped if 'allowRAR' is true, because RAR deps
-  // can exist irrespective of lexicographic ordering b/w src and dst.
+    return checkAccessDependence(std::move(srcRel), std::move(dstRel),
+                                 loopDepth, dependenceConstraints,
+                                 dependenceComponents);
+  }
+
+  PresburgerRelation srcPresRel = PresburgerRelation::getEmpty(space);
+  if (hasSrcSingle) {
+    srcPresRel = PresburgerRelation(srcRel);
+  } else if (failed(srcAccess.getAccessRelation(srcPresRel))) {
+    return DependenceResult::Failure;
+  }
+
+  PresburgerRelation dstPresRel = PresburgerRelation::getEmpty(space);
+  if (!hasSrcSingle && succeeded(dstAccess.getAccessRelation(dstRel))) {
+    dstPresRel = PresburgerRelation(dstRel);
+  } else if (failed(dstAccess.getAccessRelation(dstPresRel))) {
+    return DependenceResult::Failure;
+  }
+
+  if (srcPresRel.isObviouslyEmpty() || dstPresRel.isObviouslyEmpty())
+    return DependenceResult::NoDependence;
+
+  FlatAffineValueConstraints srcDomain(
+      srcPresRel.getDisjunct(0).getDomainSet());
+  FlatAffineValueConstraints dstDomain(
+      dstPresRel.getDisjunct(0).getDomainSet());
   unsigned numCommonLoops = getNumCommonLoops(srcDomain, dstDomain);
   assert(loopDepth <= numCommonLoops + 1 && "Invalid depth");
   if (!allowRAR && loopDepth > numCommonLoops &&
@@ -700,7 +735,7 @@ DependenceResult mlir::affine::checkMemrefAccessDependence(
     return DependenceResult::NoDependence;
   }
 
-  return checkAccessDependence(std::move(srcRel), std::move(dstRel), loopDepth,
+  return checkAccessDependence(srcPresRel, dstPresRel, loopDepth,
                                dependenceConstraints, dependenceComponents);
 }
 
@@ -745,6 +780,111 @@ DependenceResult mlir::affine::checkAccessDependence(
 
   if (dependenceConstraints)
     *dependenceConstraints = FlatAffineValueConstraints(dependenceDomain);
+  return DependenceResult::HasDependence;
+}
+
+DependenceResult mlir::affine::checkAccessDependence(
+    const PresburgerRelation &srcRel, const PresburgerRelation &dstRel,
+    unsigned loopDepth, FlatAffineValueConstraints *dependenceConstraints,
+    SmallVector<DependenceComponent, 2> *dependenceComponents) {
+  if (srcRel.isObviouslyEmpty() || dstRel.isObviouslyEmpty())
+    return DependenceResult::NoDependence;
+  if (srcRel.getNumRangeVars() != dstRel.getNumRangeVars())
+    return DependenceResult::Failure;
+
+  SmallVector<const IntegerRelation *, 4> nonEmptySrc;
+  for (const IntegerRelation &disjunct : srcRel.getAllDisjuncts()) {
+    if (!disjunct.isEmpty())
+      nonEmptySrc.push_back(&disjunct);
+  }
+  if (nonEmptySrc.empty())
+    return DependenceResult::NoDependence;
+
+  SmallVector<const IntegerRelation *, 4> nonEmptyDst;
+  for (const IntegerRelation &disjunct : dstRel.getAllDisjuncts()) {
+    if (!disjunct.isEmpty())
+      nonEmptyDst.push_back(&disjunct);
+  }
+  if (nonEmptyDst.empty())
+    return DependenceResult::NoDependence;
+
+  // Guard against combinatorial blowup across disjunct pairs.
+  constexpr uint64_t kMaxDependenceDisjunctPairs = 1024;
+  if (static_cast<uint64_t>(nonEmptySrc.size()) *
+          static_cast<uint64_t>(nonEmptyDst.size()) >
+      kMaxDependenceDisjunctPairs)
+    return DependenceResult::Failure;
+
+  bool hasAnyDependence = false;
+  FlatAffineValueConstraints mergedConstraints;
+  SmallVector<DependenceComponent, 2> mergedComponents;
+
+  for (const IntegerRelation *srcDisjunct : nonEmptySrc) {
+    for (const IntegerRelation *dstDisjunct : nonEmptyDst) {
+      IntegerRelation srcCopy(*srcDisjunct);
+      IntegerRelation dstCopy(*dstDisjunct);
+      FlatAffineValueConstraints pairConstraints;
+      SmallVector<DependenceComponent, 2> pairComponents;
+
+      DependenceResult pairResult = checkAccessDependence(
+          std::move(srcCopy), std::move(dstCopy), loopDepth,
+          dependenceConstraints ? &pairConstraints : nullptr,
+          dependenceComponents ? &pairComponents : nullptr);
+
+      if (pairResult.value == DependenceResult::Failure)
+        return DependenceResult::Failure;
+      if (pairResult.value == DependenceResult::NoDependence)
+        continue;
+
+      if (!dependenceConstraints && !dependenceComponents)
+        return DependenceResult::HasDependence;
+
+      if (!hasAnyDependence) {
+        hasAnyDependence = true;
+        if (dependenceConstraints)
+          mergedConstraints = std::move(pairConstraints);
+        if (dependenceComponents)
+          mergedComponents = std::move(pairComponents);
+        continue;
+      }
+
+      // A union of multiple non-empty dependence polyhedra cannot in general be
+      // represented as a single FlatAffineValueConstraints.
+      if (dependenceConstraints)
+        return DependenceResult::Failure;
+
+      if (dependenceComponents) {
+        if (mergedComponents.size() != pairComponents.size())
+          return DependenceResult::Failure;
+        for (unsigned k = 0, e = mergedComponents.size(); k < e; ++k) {
+          if (mergedComponents[k].op != pairComponents[k].op)
+            return DependenceResult::Failure;
+          if (!mergedComponents[k].lb.has_value() ||
+              !pairComponents[k].lb.has_value()) {
+            mergedComponents[k].lb = std::nullopt;
+          } else {
+            mergedComponents[k].lb =
+                std::min(*mergedComponents[k].lb, *pairComponents[k].lb);
+          }
+          if (!mergedComponents[k].ub.has_value() ||
+              !pairComponents[k].ub.has_value()) {
+            mergedComponents[k].ub = std::nullopt;
+          } else {
+            mergedComponents[k].ub =
+                std::max(*mergedComponents[k].ub, *pairComponents[k].ub);
+          }
+        }
+      }
+    }
+  }
+
+  if (!hasAnyDependence)
+    return DependenceResult::NoDependence;
+
+  if (dependenceConstraints)
+    *dependenceConstraints = std::move(mergedConstraints);
+  if (dependenceComponents)
+    *dependenceComponents = std::move(mergedComponents);
   return DependenceResult::HasDependence;
 }
 

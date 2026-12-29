@@ -316,3 +316,304 @@ TEST(PresburgerRelationTest, convertVarKind) {
   // Check if identifiers are transferred correctly.
   EXPECT_TRUE(expectedRel.isEqual(rel));
 }
+
+static void expectSpacesAlignedWithIds(const PresburgerRelation &rel) {
+  const PresburgerSpace &topSpace = rel.getSpace();
+  EXPECT_TRUE(topSpace.isUsingIds());
+  for (unsigned i = 0, e = rel.getNumDisjuncts(); i < e; ++i) {
+    const PresburgerSpace &disjSpace = rel.getDisjunct(i).getSpace();
+    EXPECT_TRUE(disjSpace.isUsingIds());
+    EXPECT_TRUE(topSpace.isCompatible(disjSpace));
+    for (VarKind kind : {VarKind::Domain, VarKind::Range, VarKind::Symbol}) {
+      for (unsigned j = 0, numVars = topSpace.getNumVarKind(kind); j < numVars;
+           ++j) {
+        Identifier topId = topSpace.getId(kind, j);
+        Identifier disjId = disjSpace.getId(kind, j);
+        EXPECT_EQ(topId.hasValue(), disjId.hasValue());
+        if (topId.hasValue())
+          EXPECT_EQ(topId, disjId);
+      }
+    }
+  }
+}
+
+TEST(PresburgerRelationTest, inverseEmpty) {
+  int d0 = 0, d1 = 0, r0 = 0, s0 = 0;
+  PresburgerSpace space = PresburgerSpace::getRelationSpace(2, 1, 1);
+  space.resetIds();
+  space.setId(VarKind::Domain, 0, Identifier(&d0));
+  space.setId(VarKind::Domain, 1, Identifier(&d1));
+  space.setId(VarKind::Range, 0, Identifier(&r0));
+  space.setId(VarKind::Symbol, 0, Identifier(&s0));
+
+  PresburgerRelation emptyRel = PresburgerRelation::getEmpty(space);
+  emptyRel.inverse();
+
+  EXPECT_TRUE(emptyRel.isObviouslyEmpty());
+  EXPECT_EQ(emptyRel.getNumDomainVars(), 1u);
+  EXPECT_EQ(emptyRel.getNumRangeVars(), 2u);
+  EXPECT_EQ(emptyRel.getNumSymbolVars(), 1u);
+  EXPECT_TRUE(emptyRel.getSpace().isUsingIds());
+  EXPECT_EQ(emptyRel.getSpace().getId(VarKind::Domain, 0), Identifier(&r0));
+  EXPECT_EQ(emptyRel.getSpace().getId(VarKind::Range, 0), Identifier(&d0));
+  EXPECT_EQ(emptyRel.getSpace().getId(VarKind::Range, 1), Identifier(&d1));
+  EXPECT_EQ(emptyRel.getSpace().getId(VarKind::Symbol, 0), Identifier(&s0));
+
+  // Empty relation without identifiers also swaps domain and range.
+  PresburgerRelation emptyNoIds =
+      PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace(3, 1, 2));
+  emptyNoIds.inverse();
+  EXPECT_TRUE(emptyNoIds.isObviouslyEmpty());
+  EXPECT_EQ(emptyNoIds.getNumDomainVars(), 1u);
+  EXPECT_EQ(emptyNoIds.getNumRangeVars(), 3u);
+  EXPECT_EQ(emptyNoIds.getNumSymbolVars(), 2u);
+  EXPECT_FALSE(emptyNoIds.getSpace().isUsingIds());
+}
+
+TEST(PresburgerRelationTest, mergeAndAlignSymbols) {
+  int d0 = 0, r0 = 0, symM = 0, symN = 0, symK = 0;
+
+  // Reordered and missing symbols with independent locals across disjuncts.
+  IntegerRelation disjA0 =
+      parseRelationFromSet("(x, y)[M, N] : (y - x - M == 0, x - 2 * (x "
+                           "floordiv 2) == 0)",
+                           1);
+  IntegerRelation disjA1 =
+      parseRelationFromSet("(x, y)[M, N] : (y - x - N == 0)", 1);
+  PresburgerRelation relA(disjA0);
+  relA.unionInPlace(disjA1);
+  PresburgerSpace spaceA = PresburgerSpace::getRelationSpace(1, 1, 2);
+  spaceA.resetIds();
+  spaceA.setId(VarKind::Domain, 0, Identifier(&d0));
+  spaceA.setId(VarKind::Range, 0, Identifier(&r0));
+  spaceA.setId(VarKind::Symbol, 0, Identifier(&symM));
+  spaceA.setId(VarKind::Symbol, 1, Identifier(&symN));
+  relA.setSpace(spaceA);
+
+  IntegerRelation disjB0 =
+      parseRelationFromSet("(x, y)[N, K, M] : (y - x - N - K == 0)", 1);
+  PresburgerRelation relB(disjB0);
+  PresburgerSpace spaceB = PresburgerSpace::getRelationSpace(1, 1, 3);
+  spaceB.resetIds();
+  spaceB.setId(VarKind::Domain, 0, Identifier(&d0));
+  spaceB.setId(VarKind::Range, 0, Identifier(&r0));
+  spaceB.setId(VarKind::Symbol, 0, Identifier(&symN));
+  spaceB.setId(VarKind::Symbol, 1, Identifier(&symK));
+  spaceB.setId(VarKind::Symbol, 2, Identifier(&symM));
+  relB.setSpace(spaceB);
+
+  unsigned localsA0Before = relA.getDisjunct(0).getNumLocalVars();
+  unsigned localsA1Before = relA.getDisjunct(1).getNumLocalVars();
+  EXPECT_GT(localsA0Before, 0u);
+  EXPECT_EQ(localsA1Before, 0u);
+
+  relA.mergeAndAlignSymbols(relB);
+
+  expectSpacesAlignedWithIds(relA);
+  expectSpacesAlignedWithIds(relB);
+  EXPECT_EQ(relA.getNumSymbolVars(), 3u);
+  EXPECT_EQ(relB.getNumSymbolVars(), 3u);
+  EXPECT_EQ(relA.getSpace().getId(VarKind::Symbol, 0), Identifier(&symM));
+  EXPECT_EQ(relA.getSpace().getId(VarKind::Symbol, 1), Identifier(&symN));
+  EXPECT_EQ(relA.getSpace().getId(VarKind::Symbol, 2), Identifier(&symK));
+  EXPECT_TRUE(relA.getSpace().isAligned(relB.getSpace(), VarKind::Symbol));
+  EXPECT_EQ(relA.getDisjunct(0).getNumLocalVars(), localsA0Before);
+  EXPECT_EQ(relA.getDisjunct(1).getNumLocalVars(), localsA1Before);
+
+  // Verify points under aligned symbol order [M, N, K].
+  // relA: y = x + M (even x) or y = x + N. For x=2, M=3, N=5, K=7 -> y=5 or 7.
+  EXPECT_TRUE(relA.containsPoint({2, 5, 3, 5, 7}));
+  EXPECT_TRUE(relA.containsPoint({2, 7, 3, 5, 7}));
+  EXPECT_FALSE(relA.containsPoint({2, 9, 3, 5, 7}));
+  // relB: y = x + N + K. For x=2, M=3, N=5, K=7 -> y = 14.
+  EXPECT_TRUE(relB.containsPoint({2, 14, 3, 5, 7}));
+  EXPECT_FALSE(relB.containsPoint({2, 12, 3, 5, 7}));
+
+  // Distinct symbol IDs with the same count must not be equated.
+  PresburgerRelation relM = parsePresburgerRelationFromPresburgerSet(
+      {"(x, y)[M] : (y - x - M == 0)"}, 1);
+  PresburgerSpace spaceM = PresburgerSpace::getRelationSpace(1, 1, 1);
+  spaceM.resetIds();
+  spaceM.setId(VarKind::Symbol, 0, Identifier(&symM));
+  relM.setSpace(spaceM);
+
+  PresburgerRelation relN = parsePresburgerRelationFromPresburgerSet(
+      {"(x, y)[N] : (y - x - N == 0)"}, 1);
+  PresburgerSpace spaceN = PresburgerSpace::getRelationSpace(1, 1, 1);
+  spaceN.resetIds();
+  spaceN.setId(VarKind::Symbol, 0, Identifier(&symN));
+  relN.setSpace(spaceN);
+
+  relM.mergeAndAlignSymbols(relN);
+  expectSpacesAlignedWithIds(relM);
+  expectSpacesAlignedWithIds(relN);
+  EXPECT_EQ(relM.getNumSymbolVars(), 2u);
+  EXPECT_EQ(relN.getNumSymbolVars(), 2u);
+  EXPECT_EQ(relM.getSpace().getId(VarKind::Symbol, 0), Identifier(&symM));
+  EXPECT_EQ(relM.getSpace().getId(VarKind::Symbol, 1), Identifier(&symN));
+  EXPECT_TRUE(relM.containsPoint({1, 4, 3, 10}));
+  EXPECT_TRUE(relN.containsPoint({1, 11, 3, 10}));
+
+  // Empty relation aligned with a non-empty relation.
+  PresburgerSpace emptySpace = PresburgerSpace::getRelationSpace(1, 1, 1);
+  emptySpace.resetIds();
+  emptySpace.setId(VarKind::Symbol, 0, Identifier(&symK));
+  PresburgerRelation emptyRel = PresburgerRelation::getEmpty(emptySpace);
+  emptyRel.mergeAndAlignSymbols(relM);
+  EXPECT_TRUE(emptyRel.isObviouslyEmpty());
+  EXPECT_EQ(emptyRel.getNumSymbolVars(), 3u);
+  EXPECT_EQ(emptyRel.getSpace().getId(VarKind::Symbol, 0), Identifier(&symK));
+  EXPECT_EQ(emptyRel.getSpace().getId(VarKind::Symbol, 1), Identifier(&symM));
+  EXPECT_EQ(emptyRel.getSpace().getId(VarKind::Symbol, 2), Identifier(&symN));
+  expectSpacesAlignedWithIds(relM);
+
+  // Zero-dimensional relations with anonymous and named symbols.
+  PresburgerSpace zeroA = PresburgerSpace::getRelationSpace(0, 0, 1);
+  zeroA.resetIds();
+  PresburgerRelation relZeroA = PresburgerRelation::getUniverse(zeroA);
+  PresburgerSpace zeroB = PresburgerSpace::getRelationSpace(0, 0, 1);
+  zeroB.resetIds();
+  zeroB.setId(VarKind::Symbol, 0, Identifier(&symM));
+  PresburgerRelation relZeroB = PresburgerRelation::getUniverse(zeroB);
+  relZeroA.mergeAndAlignSymbols(relZeroB);
+  EXPECT_EQ(relZeroA.getNumSymbolVars(), 2u);
+  EXPECT_EQ(relZeroB.getNumSymbolVars(), 2u);
+  EXPECT_FALSE(relZeroA.getSpace().getId(VarKind::Symbol, 0).hasValue());
+  EXPECT_EQ(relZeroA.getSpace().getId(VarKind::Symbol, 1), Identifier(&symM));
+  expectSpacesAlignedWithIds(relZeroA);
+  expectSpacesAlignedWithIds(relZeroB);
+}
+
+TEST(PresburgerRelationTest, mergeAndCompose) {
+  int idI = 0, idA = 0, idJ = 0, symM = 0, symN = 0;
+
+  // 1. Reordered symbols [M, N] vs [N, M] and direction (other: i->a,
+  // this: a->j => result: i->j).
+  PresburgerRelation other = parsePresburgerRelationFromPresburgerSet(
+      {"(i, a)[M, N] : (a - i - M == 0, i - 2 * (i floordiv 2) == 0)",
+       "(i, a)[M, N] : (a - i - N == 0)"},
+      1);
+  PresburgerSpace otherSpace = PresburgerSpace::getRelationSpace(1, 1, 2);
+  otherSpace.resetIds();
+  otherSpace.setId(VarKind::Domain, 0, Identifier(&idI));
+  otherSpace.setId(VarKind::Range, 0, Identifier(&idA));
+  otherSpace.setId(VarKind::Symbol, 0, Identifier(&symM));
+  otherSpace.setId(VarKind::Symbol, 1, Identifier(&symN));
+  other.setSpace(otherSpace);
+
+  PresburgerRelation target = parsePresburgerRelationFromPresburgerSet(
+      {"(a, j)[N, M] : (j - a - 2 * N == 0)"}, 1);
+  PresburgerSpace targetSpace = PresburgerSpace::getRelationSpace(1, 1, 2);
+  targetSpace.resetIds();
+  targetSpace.setId(VarKind::Domain, 0, Identifier(&idA));
+  targetSpace.setId(VarKind::Range, 0, Identifier(&idJ));
+  targetSpace.setId(VarKind::Symbol, 0, Identifier(&symN));
+  targetSpace.setId(VarKind::Symbol, 1, Identifier(&symM));
+  target.setSpace(targetSpace);
+
+  // Naive positional compose equates M with N and produces a different result.
+  PresburgerRelation positional = other;
+  positional.compose(target);
+
+  PresburgerRelation aligned = target;
+  aligned.mergeAndCompose(other);
+
+  expectSpacesAlignedWithIds(aligned);
+  EXPECT_EQ(aligned.getSpace().getId(VarKind::Domain, 0), Identifier(&idI));
+  EXPECT_EQ(aligned.getSpace().getId(VarKind::Range, 0), Identifier(&idJ));
+  EXPECT_EQ(aligned.getSpace().getId(VarKind::Symbol, 0), Identifier(&symN));
+  EXPECT_EQ(aligned.getSpace().getId(VarKind::Symbol, 1), Identifier(&symM));
+
+  // Result under [N, M]: j = i + M + 2N (for even i) or j = i + 3N.
+  PresburgerRelation expected = parsePresburgerRelationFromPresburgerSet(
+      {"(i, j)[N, M] : (j - i - M - 2 * N == 0, i - 2 * (i floordiv 2) == 0)",
+       "(i, j)[N, M] : (j - i - 3 * N == 0)"},
+      1);
+  EXPECT_TRUE(aligned.isEqual(expected));
+  // Under positional compose (ignoring IDs), symbols [M, N] are falsely
+  // matched with [N, M]: for odd i=1, sym0=10, sym1=1, positional gives
+  // j = 1 + 1 + 2*10 = 22 whereas aligned (N=10, M=1) gives j = 1 + 3*10 = 31.
+  EXPECT_FALSE(positional.isEqual(expected));
+
+  // 2. Distinct symbol IDs with same count: [M] and [N] stay distinct [M, N].
+  PresburgerRelation relOnlyN = parsePresburgerRelationFromPresburgerSet(
+      {"(i, a)[N] : (a - i - N == 0)"}, 1);
+  PresburgerSpace spaceOnlyN = PresburgerSpace::getRelationSpace(1, 1, 1);
+  spaceOnlyN.resetIds();
+  spaceOnlyN.setId(VarKind::Domain, 0, Identifier(&idI));
+  spaceOnlyN.setId(VarKind::Range, 0, Identifier(&idA));
+  spaceOnlyN.setId(VarKind::Symbol, 0, Identifier(&symN));
+  relOnlyN.setSpace(spaceOnlyN);
+
+  PresburgerRelation relOnlyM = parsePresburgerRelationFromPresburgerSet(
+      {"(a, j)[M] : (j - a - M == 0)"}, 1);
+  PresburgerSpace spaceOnlyM = PresburgerSpace::getRelationSpace(1, 1, 1);
+  spaceOnlyM.resetIds();
+  spaceOnlyM.setId(VarKind::Domain, 0, Identifier(&idA));
+  spaceOnlyM.setId(VarKind::Range, 0, Identifier(&idJ));
+  spaceOnlyM.setId(VarKind::Symbol, 0, Identifier(&symM));
+  relOnlyM.setSpace(spaceOnlyM);
+
+  relOnlyM.mergeAndCompose(relOnlyN);
+  expectSpacesAlignedWithIds(relOnlyM);
+  EXPECT_EQ(relOnlyM.getNumSymbolVars(), 2u);
+  EXPECT_EQ(relOnlyM.getSpace().getId(VarKind::Symbol, 0), Identifier(&symM));
+  EXPECT_EQ(relOnlyM.getSpace().getId(VarKind::Symbol, 1), Identifier(&symN));
+  PresburgerRelation expectedMN = parsePresburgerRelationFromPresburgerSet(
+      {"(i, j)[M, N] : (j - i - M - N == 0)"}, 1);
+  EXPECT_TRUE(relOnlyM.isEqual(expectedMN));
+
+  // 3. Empty relation preserves domain/range/symbol IDs.
+  PresburgerRelation emptyTarget = PresburgerRelation::getEmpty(spaceOnlyM);
+  emptyTarget.mergeAndCompose(relOnlyN);
+  EXPECT_TRUE(emptyTarget.isObviouslyEmpty());
+  EXPECT_EQ(emptyTarget.getNumDomainVars(), 1u);
+  EXPECT_EQ(emptyTarget.getNumRangeVars(), 1u);
+  EXPECT_EQ(emptyTarget.getNumSymbolVars(), 2u);
+  EXPECT_EQ(emptyTarget.getSpace().getId(VarKind::Domain, 0), Identifier(&idI));
+  EXPECT_EQ(emptyTarget.getSpace().getId(VarKind::Range, 0), Identifier(&idJ));
+  EXPECT_EQ(emptyTarget.getSpace().getId(VarKind::Symbol, 0),
+            Identifier(&symM));
+  EXPECT_EQ(emptyTarget.getSpace().getId(VarKind::Symbol, 1),
+            Identifier(&symN));
+
+  // 4. Zero-dimensional relations with distinct symbols.
+  PresburgerSpace zeroSpaceM = PresburgerSpace::getRelationSpace(0, 0, 1);
+  zeroSpaceM.resetIds();
+  zeroSpaceM.setId(VarKind::Symbol, 0, Identifier(&symM));
+  IntegerRelation zeroRelM(zeroSpaceM);
+  zeroRelM.addInequality({1, 0}); // M >= 0
+  PresburgerRelation zeroM(zeroRelM);
+
+  PresburgerSpace zeroSpaceN = PresburgerSpace::getRelationSpace(0, 0, 1);
+  zeroSpaceN.resetIds();
+  zeroSpaceN.setId(VarKind::Symbol, 0, Identifier(&symN));
+  IntegerRelation zeroRelN(zeroSpaceN);
+  zeroRelN.addInequality({1, -1}); // N - 1 >= 0
+  PresburgerRelation zeroN(zeroRelN);
+
+  zeroM.mergeAndCompose(zeroN);
+  expectSpacesAlignedWithIds(zeroM);
+  EXPECT_EQ(zeroM.getNumDomainVars(), 0u);
+  EXPECT_EQ(zeroM.getNumRangeVars(), 0u);
+  EXPECT_EQ(zeroM.getNumSymbolVars(), 2u);
+  EXPECT_TRUE(zeroM.containsPoint({0, 1}));
+  EXPECT_FALSE(zeroM.containsPoint({0, 0}));
+  EXPECT_FALSE(zeroM.containsPoint({-1, 1}));
+
+  // 5. Without identifiers, follow positional compose convention.
+  PresburgerSpace noIdSpace = PresburgerSpace::getRelationSpace(1, 1, 1);
+  PresburgerRelation noIdOther = parsePresburgerRelationFromPresburgerSet(
+      {"(i, a)[N] : (a - i - N == 0)"}, 1);
+  noIdOther.setSpace(noIdSpace);
+  PresburgerRelation noIdTarget = parsePresburgerRelationFromPresburgerSet(
+      {"(a, j)[N] : (j - a - 2 * N == 0)"}, 1);
+  noIdTarget.setSpace(noIdSpace);
+  PresburgerRelation expectedNoId = noIdOther;
+  expectedNoId.compose(noIdTarget);
+
+  noIdTarget.mergeAndCompose(noIdOther);
+  EXPECT_FALSE(noIdTarget.getSpace().isUsingIds());
+  EXPECT_FALSE(noIdTarget.getDisjunct(0).getSpace().isUsingIds());
+  EXPECT_TRUE(noIdTarget.isEqual(expectedNoId));
+}

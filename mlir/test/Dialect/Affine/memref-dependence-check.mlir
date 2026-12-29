@@ -1220,3 +1220,43 @@ func.func @uncomposed_delinearize_index_access(%A: memref<12xf32>) {
   }
   return
 }
+
+// -----
+
+// Non-convex subscript A[max(i, 6 - i)] over i in 0..6: each branch is
+// individually injective, so the self-dependence only exists across branches
+// with distances {2, 4, 6}, i.e. [2, 6].
+
+// CHECK-LABEL: func @non_convex_max_cross_branch_self_dep
+func.func @non_convex_max_cross_branch_self_dep(%A: memref<7xf32>, %v: f32) {
+  affine.for %i = 0 to 7 {
+    %idx = affine.max affine_map<(d0) -> (d0, 6 - d0)>(%i)
+    affine.store %v, %A[%idx] : memref<7xf32>
+    // expected-remark@above {{dependence from 0 to 0 at depth 1 = [2, 6]}}
+    // expected-remark@above {{dependence from 0 to 0 at depth 2 = false}}
+  }
+  return
+}
+
+// -----
+
+// Non-convex subscript A[max(i, 6 - i)] over i in 0..6 only accesses indices
+// in [3, 6], which is disjoint from store A[j] over j in 0..2: no dependence.
+
+// CHECK-LABEL: func @non_convex_max_no_dep
+func.func @non_convex_max_no_dep(%A: memref<7xf32>, %v: f32) {
+  affine.for %i = 0 to 7 {
+    %idx = affine.max affine_map<(d0) -> (d0, 6 - d0)>(%i)
+    %0 = affine.load %A[%idx] : memref<7xf32>
+    // expected-remark@above {{dependence from 0 to 0 at depth 1 = false}}
+    // expected-remark@above {{dependence from 0 to 0 at depth 2 = false}}
+    // expected-remark@above {{dependence from 0 to 1 at depth 1 = false}}
+  }
+  affine.for %j = 0 to 3 {
+    affine.store %v, %A[%j] : memref<7xf32>
+    // expected-remark@above {{dependence from 1 to 0 at depth 1 = false}}
+    // expected-remark@above {{dependence from 1 to 1 at depth 1 = false}}
+    // expected-remark@above {{dependence from 1 to 1 at depth 2 = false}}
+  }
+  return
+}

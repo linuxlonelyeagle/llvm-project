@@ -12,12 +12,15 @@
 #include "mlir/Analysis/Presburger/PresburgerSpace.h"
 #include "mlir/Analysis/Presburger/Simplex.h"
 #include "mlir/Analysis/Presburger/Utils.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <cassert>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -26,7 +29,7 @@ using namespace mlir;
 using namespace presburger;
 
 PresburgerRelation::PresburgerRelation(const IntegerRelation &disjunct)
-    : space(disjunct.getSpaceWithoutLocals()) {
+    : space(disjunct.getSpace().getSpaceWithoutLocals()) {
   unionInPlace(disjunct);
 }
 
@@ -202,11 +205,10 @@ PresburgerSet PresburgerRelation::getRangeSet() const {
 }
 
 void PresburgerRelation::inverse() {
-  for (IntegerRelation &cs : disjuncts)
-    cs.inverse();
-
-  if (getNumDisjuncts())
-    setSpace(getDisjunct(0).getSpaceWithoutLocals());
+  unsigned numRangeVars = getNumRangeVars();
+  convertVarKind(VarKind::Domain, 0, getNumDomainVars(), VarKind::Range,
+                 numRangeVars);
+  convertVarKind(VarKind::Range, 0, numRangeVars, VarKind::Domain, 0);
 }
 
 void PresburgerRelation::compose(const PresburgerRelation &rel) {
@@ -221,6 +223,112 @@ void PresburgerRelation::compose(const PresburgerRelation &rel) {
     for (const IntegerRelation &csB : rel.disjuncts) {
       IntegerRelation composition = csA;
       composition.compose(csB);
+      if (!composition.isEmpty())
+        result.unionInPlace(composition);
+    }
+  }
+  *this = result;
+}
+
+/// Enable identifiers on `space` and each disjunct while preserving local
+/// variables of each disjunct.
+static void enableIds(PresburgerSpace &space,
+                      llvm::MutableArrayRef<IntegerRelation> disjuncts) {
+  if (!space.isUsingIds())
+    space.resetIds();
+  for (IntegerRelation &cs : disjuncts)
+    if (!cs.getSpace().isUsingIds())
+      cs.setSpaceExceptLocals(space);
+}
+
+/// Swap symbol variables at `posA` and `posB` in `space` and all `disjuncts`.
+static void swapSymbolVar(PresburgerSpace &space,
+                          llvm::MutableArrayRef<IntegerRelation> disjuncts,
+                          unsigned posA, unsigned posB) {
+  if (posA == posB)
+    return;
+  space.swapVar(VarKind::Symbol, VarKind::Symbol, posA, posB);
+  for (IntegerRelation &cs : disjuncts) {
+    unsigned symOffset = cs.getVarKindOffset(VarKind::Symbol);
+    cs.swapVar(symOffset + posA, symOffset + posB);
+  }
+}
+
+/// Insert a symbol variable with identifier `id` at `pos` in `space` and all
+/// `disjuncts`.
+static void insertSymbolVar(PresburgerSpace &space,
+                            llvm::MutableArrayRef<IntegerRelation> disjuncts,
+                            unsigned pos, Identifier id) {
+  space.insertVar(VarKind::Symbol, pos);
+  space.setId(VarKind::Symbol, pos, id);
+  for (IntegerRelation &cs : disjuncts) {
+    cs.insertVar(VarKind::Symbol, pos);
+    cs.setId(VarKind::Symbol, pos, id);
+  }
+}
+
+void PresburgerRelation::mergeAndAlignSymbols(PresburgerRelation &other) {
+  if (!space.isUsingIds() && !other.space.isUsingIds()) {
+    assert(getNumSymbolVars() == other.getNumSymbolVars() &&
+           "symbol counts must match when neither relation uses identifiers");
+    return;
+  }
+
+  enableIds(space, disjuncts);
+  enableIds(other.space, other.disjuncts);
+
+  if (this == &other)
+    return;
+
+  // Align symbols of `other` with `this`, inserting symbols missing in `other`.
+  unsigned i = 0;
+  for (unsigned e = space.getNumSymbolVars(); i < e; ++i) {
+    Identifier identifier = space.getId(VarKind::Symbol, i);
+    ArrayRef<Identifier> otherSyms = other.space.getIds(VarKind::Symbol);
+    const Identifier *findBegin = otherSyms.begin() + i;
+    const Identifier *findEnd = otherSyms.end();
+    const Identifier *itr = std::find(findBegin, findEnd, identifier);
+    if (itr != findEnd) {
+      unsigned foundPos =
+          i + static_cast<unsigned>(std::distance(findBegin, itr));
+      swapSymbolVar(other.space, other.disjuncts, i, foundPos);
+    } else {
+      insertSymbolVar(other.space, other.disjuncts, i, identifier);
+    }
+  }
+
+  // Append symbols that are in `other` but not in `this`.
+  for (unsigned e = other.space.getNumSymbolVars(); i < e; ++i)
+    insertSymbolVar(space, disjuncts, i, other.space.getId(VarKind::Symbol, i));
+}
+
+void PresburgerRelation::mergeAndCompose(const PresburgerRelation &other) {
+  assert(getNumDomainVars() == other.getNumRangeVars() &&
+         "Domain of `this` and range of `other` do not match");
+
+  PresburgerRelation alignedOther = other;
+  mergeAndAlignSymbols(alignedOther);
+
+  PresburgerSpace resultSpace = PresburgerSpace::getRelationSpace(
+      alignedOther.getNumDomainVars(), getNumRangeVars(), getNumSymbolVars());
+  if (space.isUsingIds()) {
+    resultSpace.resetIds();
+    for (unsigned i = 0, e = alignedOther.getNumDomainVars(); i < e; ++i)
+      resultSpace.setId(VarKind::Domain, i,
+                        alignedOther.space.getId(VarKind::Domain, i));
+    for (unsigned i = 0, e = getNumRangeVars(); i < e; ++i)
+      resultSpace.setId(VarKind::Range, i, space.getId(VarKind::Range, i));
+    for (unsigned i = 0, e = getNumSymbolVars(); i < e; ++i)
+      resultSpace.setId(VarKind::Symbol, i, space.getId(VarKind::Symbol, i));
+  }
+
+  PresburgerRelation result = PresburgerRelation::getEmpty(resultSpace);
+  for (const IntegerRelation &csOther : alignedOther.disjuncts) {
+    for (const IntegerRelation &csThis : disjuncts) {
+      IntegerRelation composition = csOther;
+      composition.compose(csThis);
+      if (resultSpace.isUsingIds())
+        composition.setSpaceExceptLocals(resultSpace);
       if (!composition.isEmpty())
         result.unionInPlace(composition);
     }

@@ -8,6 +8,7 @@ add_mlir_unittest(MLIRPresburgerTests
   MatrixTest.cpp
   Parser.h
   ParserTest.cpp
+  PiecewiseAccessTest.cpp
   PresburgerSetTest.cpp
   PresburgerRelationTest.cpp
   PresburgerSpaceTest.cpp
