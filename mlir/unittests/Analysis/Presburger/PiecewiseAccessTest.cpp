@@ -725,6 +725,79 @@ TEST(PiecewiseAccessTest, ConvexMinUpperBoundsAndPiecewiseAccess) {
       accessRel.containsPoint(ArrayRef<int64_t>({1, 4, 4, 4, 4, 4, 5, 2})));
 }
 
+TEST(PiecewiseAccessTest, SplitOnlyWhenAccessUsesMinValue) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    %A = "test.memref"() : () -> memref<5x8xf32>
+    affine.for %i = 0 to 5 {
+      %x = affine.min affine_map<(d0) -> (d0 + 1, 3)>(%i)
+      affine.for %j = 0 to affine_map<(d0) -> (d0 * 2 - 1)>(%x) {
+        %v = affine.load %A[%i, %j] : memref<5x8xf32>
+        %w = affine.load %A[%i, %x] : memref<5x8xf32>
+      }
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+  SmallVector<Operation *, 4> loops, accesses;
+  collectLoopsAndAccesses(*module, loops, accesses);
+  ASSERT_EQ(accesses.size(), 2u);
+  SmallVector<Value, 4> ivs = getLoopIVs(loops);
+
+  // Tiling must see the coupling between i and j in the projected bounds.
+  affine::FlatAffineValueConstraints flat;
+  ASSERT_TRUE(succeeded(affine::getIndexSet(loops, &flat)));
+  ASSERT_EQ(flat.getNumDimVars(), 2u);
+  EXPECT_EQ(flat.getNumLocalVars(), 0u);
+  EXPECT_FALSE(flat.isHyperRectangular(0, 2));
+
+  FailureOr<affine::AffineValueAnalysis> analysis =
+      affine::AffineValueAnalysis::createForOps(loops);
+  ASSERT_TRUE(succeeded(analysis));
+  EXPECT_EQ(analysis->getNumMinMaxDefs(), 0u);
+  for (Operation *op : accesses) {
+    affine::AffineValueMap map;
+    affine::MemRefAccess(op).getAccessMap(&map);
+    PresburgerRelation rel =
+        PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+    ASSERT_TRUE(succeeded(analysis->buildAccessRelation(map, rel)));
+    bool usesMin = op == accesses.back();
+    EXPECT_EQ(rel.getNumDisjuncts(), usesMin ? 2u : 1u);
+    auto expected = [usesMin](int64_t i, int64_t j, int64_t a, int64_t b) {
+      int64_t x = std::min<int64_t>(i + 1, 3);
+      return j < 2 * x - 1 && a == i && b == (usesMin ? x : j);
+    };
+    expectAccess2Dx2D(rel, ivs, {0, 4}, {0, 5}, {0, 4}, {0, 5}, expected);
+  }
+}
+
+TEST(PiecewiseAccessTest, MinUsedInBothBoundDirections) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    affine.for %i = 0 to 5 {
+      %x = affine.min affine_map<(d0) -> (d0, 2)>(%i)
+      affine.for %j = affine_map<(d0) -> (d0)>(%x)
+                   to affine_map<(d0) -> (d0 + 2)>(%x) {}
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+  SmallVector<Operation *, 4> loops, accesses;
+  collectLoopsAndAccesses(*module, loops, accesses);
+  ASSERT_EQ(loops.size(), 2u);
+
+  // Using only x <= i and x <= 2 would admit j below the true lower bound.
+  affine::FlatAffineValueConstraints flat;
+  EXPECT_TRUE(failed(affine::getIndexSet(loops, &flat)));
+  PresburgerSet domain =
+      PresburgerSet::getEmpty(PresburgerSpace::getSetSpace());
+  ASSERT_TRUE(succeeded(affine::getIndexSet(loops, domain)));
+  for (int64_t i : llvm::seq<int64_t>(0, 5)) {
+    int64_t x = std::min<int64_t>(i, 2);
+    for (int64_t j : llvm::seq<int64_t>(-1, 5))
+      EXPECT_EQ(domain.containsPoint(ArrayRef<int64_t>({i, j})),
+                x <= j && j < x + 2);
+  }
+}
+
 TEST(PiecewiseAccessTest, PointDomainWithFreeTileIV) {
   MLIRContext context(MLIRContext::Threading::DISABLED);
   OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(

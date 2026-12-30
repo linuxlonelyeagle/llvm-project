@@ -66,11 +66,13 @@ LogicalResult addAffineIfDomain(FlatAffineValueConstraints &domain,
 /// FlatAffineValueConstraints base domain and expands registered min/max
 /// definitions on demand into disjoint polyhedral pieces.
 ///
-/// Each SSA Value is registered at most once per analysis instance so shared
-/// values across loop bounds, affine.if conditions, and access subscripts map
-/// to the same constraint column and piecewise split. Independent analyses
-/// (such as separate source and destination accesses) use separate instances
-/// and materialize temporary definition columns as local variables.
+/// Active piecewise definitions share a single constraint column and split
+/// across loop bounds, affine.if conditions, and access subscripts. Convex
+/// loop-bound min/max values eliminated by polarity projection are removed from
+/// the base constraints and re-registered on demand if later referenced by an
+/// affine.if or access. Independent analyses (such as separate source and
+/// destination accesses) use separate instances and materialize temporary
+/// definition columns as local variables.
 class AffineValueAnalysis {
 public:
   using Options = AffineValueAnalysisOptions;
@@ -139,13 +141,34 @@ private:
     bool isMax = false;
   };
 
-  LogicalResult registerValueImpl(Value val, unsigned depth);
+  friend LogicalResult addAffineLoopDomain(FlatAffineValueConstraints &domain,
+                                           Operation *op);
+
+  static LogicalResult collectValueDefs(FlatAffineValueConstraints &cst,
+                                        Value val,
+                                        SmallVectorImpl<MinMaxDef> &defs,
+                                        unsigned maxDefs, unsigned maxDepth,
+                                        unsigned depth, bool allowOuterLoopIVs);
+  static LogicalResult collectLoopBoundDefs(FlatAffineValueConstraints &cst,
+                                            Operation *op,
+                                            SmallVectorImpl<MinMaxDef> &defs,
+                                            unsigned maxDefs, unsigned maxDepth,
+                                            bool allowOuterLoopIVs);
+  static LogicalResult
+  eliminateConvexDefsByPolarity(FlatAffineValueConstraints &cst,
+                                SmallVectorImpl<MinMaxDef> &defs);
+
+  /// Enumerate disjoint branches under the supplied limits. Without piecewise
+  /// options, include ties in every branch for the single-polyhedron check.
+  static LogicalResult
+  expandMinMaxDefs(const FlatAffineValueConstraints &curCst,
+                   ArrayRef<MinMaxDef> defs, unsigned defIndex,
+                   const Options *piecewise, unsigned &visitedNodes,
+                   SmallVectorImpl<FlatAffineValueConstraints> &branches);
+
+  LogicalResult addAffineLoopOpDomain(Operation *op);
   LogicalResult addAffineIfOpDomain(AffineIfOp ifOp);
   LogicalResult addAffineOpDomain(Operation *op, Operation *accessOp);
-  LogicalResult
-  expandMinMaxDefs(const FlatAffineValueConstraints &curCst, unsigned defIndex,
-                   unsigned &visitedNodes,
-                   SmallVectorImpl<FlatAffineValueConstraints> &branches) const;
   void convertTempVarsToLocals(presburger::IntegerRelation &rel) const;
   presburger::PresburgerSpace getVisibleDomainSpace() const;
 

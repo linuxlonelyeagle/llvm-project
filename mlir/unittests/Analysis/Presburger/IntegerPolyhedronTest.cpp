@@ -1609,6 +1609,18 @@ TEST(IntegerPolyhedronTest, affineMinMaxConjunctiveAndNegativeCoeff) {
 }
 
 TEST(IntegerPolyhedronTest, affineMinMaxOppositeDirectionAndTile) {
+  // The first two candidates tie with i at opposite ends. The final
+  // candidate gives the exact bound everywhere, including both ties.
+  expectAffineMinMaxDomain(
+      R"mlir(
+        affine.for %i = 1 to 6 {
+          %ub = affine.max affine_map<(d0) -> (1, 2 * d0 - 5, d0)>(%i)
+          affine.for %j = 0 to affine_map<(d0) -> (d0)>(%ub) {}
+        })mlir",
+      {0, 6}, {-1, 6}, [](int64_t i, int64_t j) {
+        return i >= 1 && i < 6 && j >= 0 && j < i;
+      });
+
   // Opposite-direction UB < max(0, i - 1) simplifies to j < i - 1 with j >= 0.
   expectAffineMinMaxDomain(
       R"mlir(
