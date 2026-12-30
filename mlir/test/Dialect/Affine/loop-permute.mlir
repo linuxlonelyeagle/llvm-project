@@ -77,3 +77,23 @@ func.func @check_validity_with_iter_args(%U0 : index, %U1 : index, %U2 : index) 
   }
   return
 }
+
+// -----
+
+// With s = 1, swapping i and j changes the last value stored at A[1].
+// Keep the original order when the semi-affine access cannot be analyzed.
+// CHECK-210-VALID-LABEL: func @check_validity_dependence_failure
+func.func @check_validity_dependence_failure(%A: memref<?xindex>, %s: index) {
+  affine.for %i = 0 to 2 {
+    affine.for %k = 0 to 4 {
+      affine.for %j = 0 to 3 {
+        %p = affine.apply affine_map<(d0, d1)[s0] -> (d0 * s0 + d1)>(%i, %j)[%s]
+        affine.store %i, %A[%p] : memref<?xindex>
+      }
+    }
+  }
+  return
+}
+//      CHECK-210-VALID: affine.for %{{.*}} = 0 to 2 {
+// CHECK-210-VALID-NEXT:   affine.for %{{.*}} = 0 to 4 {
+// CHECK-210-VALID-NEXT:     affine.for %{{.*}} = 0 to 3 {

@@ -9,6 +9,8 @@
 #include "mlir/Analysis/Presburger/PresburgerRelation.h"
 #include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
 #include "mlir/Dialect/Affine/Analysis/AffineStructures.h"
+#include "mlir/Dialect/Affine/Analysis/AffineValueAnalysis.h"
+#include "mlir/Dialect/Affine/Analysis/Utils.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/IR/AffineValueMap.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -92,8 +94,22 @@ void verifyIdsAndBindSymbols(const PresburgerRelation &rel, VarKind dimKind,
     ASSERT_TRUE(found) << "expected symbol identifier not found in space";
   }
 
-  for (const IntegerRelation &disjunct : rel.getAllDisjuncts())
-    EXPECT_TRUE(disjunct.getSpace().isAligned(space));
+  // Anonymous range identifiers compare unequal even to themselves.
+  for (const IntegerRelation &disjunct : rel.getAllDisjuncts()) {
+    const PresburgerSpace &branch = disjunct.getSpace();
+    ASSERT_TRUE(branch.isUsingIds());
+    for (VarKind kind : {VarKind::Domain, VarKind::Range, VarKind::Symbol}) {
+      ASSERT_EQ(branch.getNumVarKind(kind), space.getNumVarKind(kind));
+      for (unsigned i = 0, e = space.getNumVarKind(kind); i < e; ++i) {
+        Identifier topId = space.getId(kind, i);
+        Identifier disjId = branch.getId(kind, i);
+        EXPECT_EQ(disjId.hasValue(), topId.hasValue());
+        if (topId.hasValue()) {
+          EXPECT_EQ(disjId, topId);
+        }
+      }
+    }
+  }
 }
 
 /// Verifies a 1D-domain, 1D-range access relation against `expected(i, a)`
@@ -444,6 +460,11 @@ TEST(PiecewiseAccessTest, DifferentSymbolsAndLocalFloorDiv) {
       PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
   ASSERT_TRUE(
       succeeded(affine::MemRefAccess(memOps[1]).getAccessRelation(minSymRel)));
+  expectAccess1Dx1D(minSymRel, iv, {-1, 6}, {-1, 6},
+                    [](int64_t i, int64_t a) {
+                      return i >= 0 && i < 6 && a == std::min<int64_t>(i, 3);
+                    },
+                    {{symN, 3}});
   EXPECT_TRUE(affine::hasDependence(
       affine::checkAccessDependence(floorDivRel, minSymRel, /*loopDepth=*/1)));
 
@@ -480,6 +501,14 @@ TEST(PiecewiseAccessTest, NonConvexLoopDomain) {
   ASSERT_EQ(memOps.size(), 1u);
   SmallVector<Value, 4> ivs = getLoopIVs(loops);
 
+  // The failed upper bound must not leave the lower bound on %j behind.
+  affine::FlatAffineValueConstraints flat;
+  flat.appendDimVar(ivs);
+  ASSERT_TRUE(succeeded(affine::addAffineLoopDomain(flat, loops.front())));
+  affine::FlatAffineValueConstraints outer = flat;
+  EXPECT_TRUE(failed(affine::addAffineLoopDomain(flat, loops.back())));
+  EXPECT_TRUE(flat.isObviouslyEqual(outer));
+
   PresburgerSet domain =
       PresburgerSet::getEmpty(PresburgerSpace::getSetSpace());
   ASSERT_TRUE(succeeded(affine::getIndexSet(loops, domain)));
@@ -512,6 +541,73 @@ TEST(PiecewiseAccessTest, NonConvexLoopDomain) {
                       return ((t == 0 && j == 0) || (t == 2 && j == 0)) &&
                              a0 == t && a1 == j;
                     });
+}
+
+TEST(PiecewiseAccessTest, AffineIfMinWithApply) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    %A = "test.memref"() : () -> memref<16xf32>
+    %N = "test.sym"() : () -> index
+    affine.for %i = 0 to 6 {
+      %m = affine.min affine_map<(d0)[s0] -> (d0, s0)>(%i)[%N]
+      %next = affine.apply affine_map<(d0) -> (d0 + 1)>(%i)
+      %prev = affine.apply affine_map<(d0) -> (d0 - 1)>(%i)
+      affine.if affine_set<(d0, d1) : (d0 - d1 >= 0)>(%m, %next) {
+        %x = affine.load %A[%m] : memref<16xf32>
+      }
+      affine.if affine_set<(d0, d1) : (d0 - d1 >= 0)>(%m, %prev) {
+        %y = affine.load %A[%m] : memref<16xf32>
+      }
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+  SmallVector<Operation *, 4> loops, memOps;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(loops.size(), 1u);
+  ASSERT_EQ(memOps.size(), 2u);
+  Value iv = getLoopIVs(loops)[0];
+  SmallVector<Value, 4> syms = collectTopLevelValues(*module, "test.sym");
+  ASSERT_EQ(syms.size(), 1u);
+
+  // min(i, N) >= i + 1 is impossible. Both paths must preserve the IV and
+  // symbol even when no branch survives.
+  for (Operation *op : memOps) {
+    int64_t offset = op == memOps.front() ? 1 : -1;
+    SmallVector<Operation *, 4> enclosing;
+    affine::getEnclosingAffineOps(*op, &enclosing);
+    affine::FlatAffineValueConstraints flat;
+    EXPECT_TRUE(failed(affine::getIndexSet(enclosing, &flat)));
+    affine::MemRefAccess access(op);
+    IntegerRelation single(PresburgerSpace::getRelationSpace());
+    EXPECT_TRUE(failed(access.getAccessRelation(single)));
+
+    PresburgerSet domain =
+        PresburgerSet::getEmpty(PresburgerSpace::getSetSpace());
+    ASSERT_TRUE(succeeded(affine::getIndexSet(enclosing, domain)));
+    PresburgerRelation rel =
+        PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+    ASSERT_TRUE(succeeded(access.getAccessRelation(rel)));
+    EXPECT_EQ(domain.isIntegerEmpty(), offset == 1);
+    EXPECT_EQ(rel.isIntegerEmpty(), offset == 1);
+    for (int64_t n : {0, 2, 5}) {
+      SmallVector<int64_t, 4> point;
+      verifyIdsAndBindSymbols(domain, VarKind::SetDim, {iv}, {{syms[0], n}},
+                              point);
+      ASSERT_FALSE(::testing::Test::HasFatalFailure());
+      auto inDomain = [n, offset](int64_t i) {
+        return 0 <= i && i < 6 && std::min(i, n) >= i + offset;
+      };
+      for (int64_t i = -1; i <= 6; ++i) {
+        point[0] = i;
+        EXPECT_EQ(domain.containsPoint(point), inDomain(i));
+      }
+      expectAccess1Dx1D(rel, iv, {-1, 6}, {-1, 6},
+                        [&](int64_t i, int64_t a) {
+                          return inDomain(i) && a == std::min(i, n);
+                        },
+                        {{syms[0], n}});
+    }
+  }
 }
 
 TEST(PiecewiseAccessTest, UnsupportedCases) {
@@ -561,5 +657,401 @@ TEST(PiecewiseAccessTest, UnsupportedCases) {
     access.getAccessMap(&accessMap);
     EXPECT_TRUE(failed(affine::getAccessRelation(accessMap, flatDomain, rel)));
   }
+}
+
+TEST(PiecewiseAccessTest, ConvexMinUpperBoundsAndPiecewiseAccess) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    %A = "test.memref"() : () -> memref<5xf32>
+    %val = "test.val"() : () -> f32
+    affine.for %i0 = 0 to 5 {
+      %ub1 = affine.min affine_map<(d0) -> (d0 + 4, 5)>(%i0)
+      affine.for %i1 = 0 to affine_map<(d0) -> (d0)>(%ub1) {
+        %ub2 = affine.min affine_map<(d0) -> (d0 + 4, 5)>(%i1)
+        affine.for %i2 = 0 to affine_map<(d0) -> (d0)>(%ub2) {
+          %ub3 = affine.min affine_map<(d0) -> (d0 + 4, 5)>(%i2)
+          affine.for %i3 = 0 to affine_map<(d0) -> (d0)>(%ub3) {
+            %ub4 = affine.min affine_map<(d0) -> (d0 + 4, 5)>(%i3)
+            affine.for %i4 = 0 to affine_map<(d0) -> (d0)>(%ub4) {
+              %ub5 = affine.min affine_map<(d0) -> (d0 + 4, 5)>(%i4)
+              affine.for %i5 = 0 to affine_map<(d0) -> (d0)>(%ub5) {
+                %ub6 = affine.min affine_map<(d0) -> (d0 + 4, 5)>(%i5)
+                affine.for %i6 = 0 to affine_map<(d0) -> (d0)>(%ub6) {
+                  %x = affine.min affine_map<(d0) -> (d0, 2)>(%i6)
+                  affine.store %val, %A[%x] : memref<5xf32>
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  SmallVector<Operation *, 8> loops, memOps;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(loops.size(), 7u);
+  ASSERT_EQ(memOps.size(), 1u);
+  SmallVector<Value, 4> ivs = getLoopIVs(loops);
+
+  // Six conjunctive min upper bounds keep the domain convex, so only the
+  // two-branch subscript splits the access relation.
+  PresburgerRelation accessRel =
+      PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+  ASSERT_TRUE(
+      succeeded(affine::MemRefAccess(memOps[0]).getAccessRelation(accessRel)));
+  ASSERT_EQ(accessRel.getNumDomainVars(), 7u);
+  ASSERT_EQ(accessRel.getNumRangeVars(), 1u);
+  EXPECT_EQ(accessRel.getNumDisjuncts(), 2u);
+
+  SmallVector<int64_t, 8> pt;
+  verifyIdsAndBindSymbols(accessRel, VarKind::Domain, ivs, {}, pt);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+  // Representative points covering both subscript branches and both upper-bound
+  // terms (d0 + 4 and 5).
+  EXPECT_TRUE(
+      accessRel.containsPoint(ArrayRef<int64_t>({0, 0, 0, 0, 0, 0, 1, 1})));
+  EXPECT_TRUE(
+      accessRel.containsPoint(ArrayRef<int64_t>({1, 4, 4, 4, 4, 4, 4, 2})));
+  EXPECT_FALSE(
+      accessRel.containsPoint(ArrayRef<int64_t>({0, 0, 0, 0, 0, 0, 3, 3})));
+  EXPECT_FALSE(
+      accessRel.containsPoint(ArrayRef<int64_t>({0, 0, 0, 0, 0, 0, 1, 2})));
+  EXPECT_FALSE(
+      accessRel.containsPoint(ArrayRef<int64_t>({0, 4, 0, 0, 0, 0, 0, 0})));
+  EXPECT_FALSE(
+      accessRel.containsPoint(ArrayRef<int64_t>({1, 4, 4, 4, 4, 4, 5, 2})));
+}
+
+TEST(PiecewiseAccessTest, PointDomainWithFreeTileIV) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    affine.for %t = 0 to 3 {
+      %end = affine.min affine_map<(d0) -> (d0 * 4 + 4, 15)>(%t)
+      affine.for %i = 0 to affine_map<(d0) -> (d0)>(%end) step 2 {}
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+  SmallVector<Operation *, 4> loops, memOps;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(loops.size(), 2u);
+  SmallVector<Value, 4> ivs = getLoopIVs(loops);
+
+  // Schedule projection puts point IVs first and leaves outer tiles free.
+  affine::FlatAffineValueConstraints domain;
+  domain.appendDimVar({ivs[1], ivs[0]});
+  ASSERT_TRUE(succeeded(affine::addAffineLoopDomain(domain, loops[1])));
+  ASSERT_EQ(domain.getNumDimVars(), 2u);
+  EXPECT_EQ(domain.getValue(0), ivs[1]);
+  EXPECT_EQ(domain.getValue(1), ivs[0]);
+  PresburgerSet points(domain);
+  for (int64_t t : llvm::seq<int64_t>(0, 5))
+    for (int64_t i : llvm::seq<int64_t>(-1, 17))
+      EXPECT_EQ(points.containsPoint(ArrayRef<int64_t>({i, t})),
+                i >= 0 && i < std::min<int64_t>(4 * t + 4, 15) && i % 2 == 0);
+}
+
+TEST(PiecewiseAccessTest, ParallelBoundsShareOneSplit) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    %A = "test.memref"() : () -> memref<4x4xf32>
+    affine.for %i = 0 to 5 {
+      %x = affine.min affine_map<(d0) -> (d0 + 1, 3)>(%i)
+      %y = affine.max affine_map<(d0) -> (4 - d0, 2)>(%i)
+      affine.parallel (%j, %k) = (0, 0) to (%x, %y) {
+        %v = affine.load %A[%j, %k] : memref<4x4xf32>
+      }
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+  SmallVector<Operation *, 4> loops, memOps, ops;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(memOps.size(), 1u);
+  affine::getEnclosingAffineOps(*memOps.front(), &ops);
+
+  // Both bounds share the same operand list. Only %y needs a split.
+  affine::AffineValueAnalysisOptions options;
+  options.maxMinMaxOps = 1;
+  FailureOr<affine::AffineValueAnalysis> analysis =
+      affine::AffineValueAnalysis::createForOps(ops, memOps.front(), options);
+  ASSERT_TRUE(succeeded(analysis));
+  PresburgerSet domain =
+      PresburgerSet::getEmpty(PresburgerSpace::getSetSpace());
+  ASSERT_TRUE(succeeded(analysis->buildDomainSet(domain)));
+  EXPECT_EQ(domain.getNumDisjuncts(), 2u);
+  for (int64_t i : llvm::seq<int64_t>(0, 5))
+    for (int64_t j : llvm::seq<int64_t>(0, 4))
+      for (int64_t k : llvm::seq<int64_t>(0, 5))
+        EXPECT_EQ(domain.containsPoint(ArrayRef<int64_t>({i, j, k})),
+                  j < std::min<int64_t>(i + 1, 3) &&
+                      k < std::max<int64_t>(4 - i, 2));
+}
+
+TEST(PiecewiseAccessTest, SharedMinMaxAcrossBoundIfAndAccess) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    %A = "test.memref"() : () -> memref<16x8xf32>
+    affine.for %i = 0 to 5 {
+      %m = affine.max affine_map<(d0) -> (d0, 2)>(%i)
+      %m1 = affine.apply affine_map<(d0) -> (d0 + 1)>(%m)
+      affine.for %j = 0 to affine_map<(d0) -> (d0)>(%m1) {
+        affine.if affine_set<(d0, d1) : (d1 - d0 + 2 >= 0)>(%m1, %j) {
+          %idx = affine.apply affine_map<(d0, d1) -> (d0 + d1)>(%m1, %j)
+          %v = affine.load %A[%idx, %m] : memref<16x8xf32>
+        }
+      }
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  SmallVector<Operation *, 4> loops, memOps;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(loops.size(), 2u);
+  ASSERT_EQ(memOps.size(), 1u);
+  SmallVector<Value, 4> ivs = getLoopIVs(loops);
+
+  SmallVector<Operation *, 4> enclosing;
+  affine::getEnclosingAffineOps(*memOps[0], &enclosing);
+
+  // Reusing %m across the loop bound, affine.if, and access through
+  // affine.apply must keep unique IVs and only two disjuncts.
+  PresburgerSet domain =
+      PresburgerSet::getEmpty(PresburgerSpace::getSetSpace());
+  ASSERT_TRUE(succeeded(affine::getIndexSet(enclosing, domain)));
+  ASSERT_EQ(domain.getNumDomainVars(), 0u);
+  ASSERT_EQ(domain.getNumRangeVars(), 2u);
+  EXPECT_EQ(domain.getNumDisjuncts(), 2u);
+
+  SmallVector<int64_t, 4> domPt;
+  verifyIdsAndBindSymbols(domain, VarKind::SetDim, ivs, {}, domPt);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+  PresburgerRelation accessRel =
+      PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+  ASSERT_TRUE(
+      succeeded(affine::MemRefAccess(memOps[0]).getAccessRelation(accessRel)));
+  EXPECT_EQ(accessRel.getNumDisjuncts(), 2u);
+
+  auto expected = [](int64_t i, int64_t j, int64_t a0, int64_t a1) {
+    if (i < 0 || i >= 5)
+      return false;
+    int64_t m = std::max<int64_t>(i, 2);
+    int64_t m1 = m + 1;
+    return j >= 0 && j < m1 && j >= m - 1 && a0 == m1 + j && a1 == m;
+  };
+  expectAccess2Dx2D(accessRel, ivs, {-1, 5}, {-1, 5}, {0, 9}, {0, 5}, expected);
+}
+
+TEST(PiecewiseAccessTest, StandaloneAffineValueAnalysis) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    affine.for %i = 0 to 7 {
+      %x = affine.max affine_map<(d0) -> (d0, 6 - d0)>(%i)
+      %y = affine.apply affine_map<(d0) -> (d0 + 1)>(%x)
+      %z = affine.min affine_map<(d0) -> (d0, 1)>(%i)
+      "test.use"(%x, %y, %z) : (index, index, index) -> ()
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  SmallVector<Operation *, 4> loops, memOps;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(loops.size(), 1u);
+  affine::AffineForOp forOp = cast<affine::AffineForOp>(loops[0]);
+  Value iv = forOp.getInductionVar();
+  Operation &maxOp = forOp.getBody()->front();
+  Operation *applyOp = maxOp.getNextNode();
+  Value maxVal = maxOp.getResult(0);
+  Value applyVal = applyOp->getResult(0);
+  Value minVal = applyOp->getNextNode()->getResult(0);
+
+  // Tight branch budget ensures independent getValueRelation queries do not
+  // accumulate unrelated min/max splits on the same analysis instance.
+  affine::AffineValueAnalysisOptions options;
+  options.maxBranches = 2;
+  options.maxMinMaxOps = 1;
+  FailureOr<affine::AffineValueAnalysis> analysis =
+      affine::AffineValueAnalysis::createForOps(loops, nullptr, options);
+  ASSERT_TRUE(succeeded(analysis));
+
+  PresburgerRelation applyRel =
+      PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+  ASSERT_TRUE(succeeded(analysis->getValueRelation(applyVal, applyRel)));
+  EXPECT_EQ(applyRel.getNumDisjuncts(), 2u);
+  expectAccess1Dx1D(applyRel, iv, {-1, 7}, {0, 8}, [](int64_t i, int64_t y) {
+    return i >= 0 && i < 7 && y == std::max<int64_t>(i, 6 - i) + 1;
+  });
+
+  // The tie point (i = 3, y = 4) must be covered by exactly one disjunct.
+  unsigned tieMatches = 0;
+  for (const IntegerRelation &disjunct : applyRel.getAllDisjuncts())
+    tieMatches +=
+        disjunct.containsPointNoLocal(ArrayRef<int64_t>({3, 4})).has_value()
+            ? 1u
+            : 0u;
+  EXPECT_EQ(tieMatches, 1u);
+
+  PresburgerRelation minRel =
+      PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+  ASSERT_TRUE(succeeded(analysis->getValueRelation(minVal, minRel)));
+  EXPECT_EQ(minRel.getNumDisjuncts(), 2u);
+  expectAccess1Dx1D(minRel, iv, {-1, 7}, {-1, 3}, [](int64_t i, int64_t z) {
+    return i >= 0 && i < 7 && z == std::min<int64_t>(i, 1);
+  });
+
+  // The second definition exceeds the budget. Roll back the first one too.
+  EXPECT_TRUE(failed(analysis->registerValues({minVal, maxVal})));
+  EXPECT_FALSE(analysis->getBaseConstraints().containsVar(minVal));
+  EXPECT_TRUE(analysis->getBaseConstraints().containsVar(iv));
+  EXPECT_EQ(analysis->getNumMinMaxDefs(), 0u);
+
+  // The budget is available again, and repeated values share one definition.
+  ASSERT_TRUE(succeeded(analysis->registerValues(maxVal)));
+  ASSERT_TRUE(succeeded(analysis->registerValues({maxVal, maxVal})));
+  PresburgerRelation maxRel =
+      PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+  ASSERT_TRUE(succeeded(analysis->getValueRelation(maxVal, maxRel)));
+  EXPECT_EQ(maxRel.getNumDisjuncts(), 2u);
+  expectAccess1Dx1D(maxRel, iv, {-1, 7}, {0, 7}, [](int64_t i, int64_t x) {
+    return i >= 0 && i < 7 && x == std::max<int64_t>(i, 6 - i);
+  });
+}
+
+TEST(PiecewiseAccessTest, CreateForOpsParallelIfAndUnsupported) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    %A = "test.memref"() : () -> memref<8xf32>
+    affine.parallel (%i, %j) = (0, 0) to (3, 4) {
+      affine.if affine_set<(d0, d1) : (d0 + d1 - 2 >= 0)>(%i, %j) {
+        %v0 = affine.load %A[%i] : memref<8xf32>
+      } else {
+        %m0 = affine.max affine_map<(d0) -> (d0, 1)>(%i)
+        %v1 = affine.load %A[%m0] : memref<8xf32>
+      }
+    }
+    affine.for %k = 0 to 6 step 2 {
+      %m1 = affine.min affine_map<(d0) -> (d0, 2)>(%k)
+      %v2 = affine.load %A[%m1] : memref<8xf32>
+    }
+    affine.parallel (%p, %q) = (0, 0) to (4, 4) step (1, 2) {
+      %m2 = affine.min affine_map<(d0) -> (d0, 2)>(%q)
+      %v3 = affine.load %A[%m2] : memref<8xf32>
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  SmallVector<Operation *, 4> loops, memOps;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(memOps.size(), 4u);
+
+  // Unit-step affine.parallel with multiple IVs and affine.if then-branch.
+  SmallVector<Operation *, 4> thenOps;
+  affine::getEnclosingAffineOps(*memOps[0], &thenOps);
+  FailureOr<affine::AffineValueAnalysis> okAnalysis =
+      affine::AffineValueAnalysis::createForOps(thenOps, memOps[0]);
+  ASSERT_TRUE(succeeded(okAnalysis));
+  PresburgerSet domain =
+      PresburgerSet::getEmpty(PresburgerSpace::getSetSpace());
+  ASSERT_TRUE(succeeded(okAnalysis->buildDomainSet(domain)));
+  affine::AffineParallelOp parOp = cast<affine::AffineParallelOp>(thenOps[0]);
+  SmallVector<Value, 2> parIVs(parOp.getIVs().begin(), parOp.getIVs().end());
+  SmallVector<int64_t, 4> domPt;
+  verifyIdsAndBindSymbols(domain, VarKind::SetDim, parIVs, {}, domPt);
+  EXPECT_TRUE(domain.containsPoint(ArrayRef<int64_t>({1, 1})));
+  EXPECT_TRUE(domain.containsPoint(ArrayRef<int64_t>({2, 3})));
+  EXPECT_FALSE(domain.containsPoint(ArrayRef<int64_t>({0, 1})));
+  EXPECT_FALSE(domain.containsPoint(ArrayRef<int64_t>({3, 0})));
+
+  // Reject else-region access and non-unit-step affine.for / affine.parallel
+  // in both createForOps and MemRefAccess with min/max subscripts.
+  for (Operation *memOp : ArrayRef<Operation *>(memOps).drop_front()) {
+    SmallVector<Operation *, 4> ops;
+    affine::getEnclosingAffineOps(*memOp, &ops);
+    EXPECT_TRUE(failed(affine::AffineValueAnalysis::createForOps(ops, memOp)));
+    PresburgerRelation rel =
+        PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+    EXPECT_TRUE(failed(affine::MemRefAccess(memOp).getAccessRelation(rel)));
+  }
+}
+
+TEST(PiecewiseAccessTest, EmptyDomainSemiAffineAccess) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    %A = "test.memref"() : () -> memref<16xf32>
+    %S = "test.sym"() : () -> index
+    affine.for %i = 0 to 0 {
+      %x = affine.min affine_map<(d0) -> (d0, 2)>(%i)
+      %p = affine.apply affine_map<(d0)[s0] -> (d0 * s0)>(%x)[%S]
+      %v = affine.load %A[%p] : memref<16xf32>
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  SmallVector<Operation *, 4> loops, memOps;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(loops.size(), 1u);
+  ASSERT_EQ(memOps.size(), 1u);
+  Value iv = getLoopIVs(loops)[0];
+  SmallVector<Value, 4> syms = collectTopLevelValues(*module, "test.sym");
+  ASSERT_EQ(syms.size(), 1u);
+
+  PresburgerRelation rel =
+      PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+  affine::MemRefAccess access(memOps[0]);
+  ASSERT_TRUE(succeeded(access.getAccessRelation(rel)));
+  EXPECT_TRUE(rel.isIntegerEmpty());
+  ASSERT_EQ(rel.getNumDomainVars(), 1u);
+  ASSERT_EQ(rel.getNumRangeVars(), 1u);
+
+  SmallVector<int64_t, 4> pt;
+  verifyIdsAndBindSymbols(rel, VarKind::Domain, {iv}, {{syms[0], 0}}, pt);
+}
+
+TEST(PiecewiseAccessTest, LocalDivBranchAndSubscriptWithUnusedIV) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  OwningOpRef<ModuleOp> module = parseAffineModule(context, R"mlir(
+    %A = "test.memref"() : () -> memref<8xf32>
+    affine.for %i = 0 to 6 {
+      affine.for %j = 0 to 3 {
+        %x = affine.max affine_map<(d0) -> (d0 floordiv 2, 1)>(%i)
+        %idx = affine.apply affine_map<(d0, d1) -> (d0 + d1 mod 3)>(%x, %i)
+        %v = affine.load %A[%idx] : memref<8xf32>
+      }
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  SmallVector<Operation *, 4> loops, memOps;
+  collectLoopsAndAccesses(*module, loops, memOps);
+  ASSERT_EQ(loops.size(), 2u);
+  ASSERT_EQ(memOps.size(), 1u);
+  SmallVector<Value, 4> ivs = getLoopIVs(loops);
+
+  PresburgerRelation rel =
+      PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+  affine::MemRefAccess access(memOps[0]);
+  ASSERT_TRUE(succeeded(access.getAccessRelation(rel)));
+  ASSERT_EQ(rel.getNumDomainVars(), 2u);
+  ASSERT_EQ(rel.getNumRangeVars(), 1u);
+
+  SmallVector<int64_t, 4> pt;
+  verifyIdsAndBindSymbols(rel, VarKind::Domain, ivs, {}, pt);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+  // Exact points covering both max(i floordiv 2, 1) branches, i mod 3, and
+  // bounds on the unreferenced IV %j.
+  EXPECT_TRUE(rel.containsPoint(ArrayRef<int64_t>({0, 0, 1})));
+  EXPECT_TRUE(rel.containsPoint(ArrayRef<int64_t>({1, 2, 2})));
+  EXPECT_TRUE(rel.containsPoint(ArrayRef<int64_t>({2, 1, 3})));
+  EXPECT_TRUE(rel.containsPoint(ArrayRef<int64_t>({4, 2, 3})));
+  EXPECT_TRUE(rel.containsPoint(ArrayRef<int64_t>({5, 0, 4})));
+
+  EXPECT_FALSE(rel.containsPoint(ArrayRef<int64_t>({1, 0, 1})));
+  EXPECT_FALSE(rel.containsPoint(ArrayRef<int64_t>({4, 0, 2})));
+  EXPECT_FALSE(rel.containsPoint(ArrayRef<int64_t>({4, 3, 3})));
+  EXPECT_FALSE(rel.containsPoint(ArrayRef<int64_t>({4, -1, 3})));
+  EXPECT_FALSE(rel.containsPoint(ArrayRef<int64_t>({6, 0, 3})));
 }
 } // namespace

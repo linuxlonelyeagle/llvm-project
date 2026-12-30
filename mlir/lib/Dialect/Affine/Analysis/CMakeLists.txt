@@ -1,6 +1,7 @@
 add_mlir_dialect_library(MLIRAffineAnalysis
   AffineAnalysis.cpp
   AffineStructures.cpp
+  AffineValueAnalysis.cpp
   LoopAnalysis.cpp
   NestedMatcher.cpp
   PiecewiseAccess.cpp

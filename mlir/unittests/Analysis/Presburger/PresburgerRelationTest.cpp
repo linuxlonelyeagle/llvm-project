@@ -330,8 +330,9 @@ static void expectSpacesAlignedWithIds(const PresburgerRelation &rel) {
         Identifier topId = topSpace.getId(kind, j);
         Identifier disjId = disjSpace.getId(kind, j);
         EXPECT_EQ(topId.hasValue(), disjId.hasValue());
-        if (topId.hasValue())
+        if (topId.hasValue()) {
           EXPECT_EQ(topId, disjId);
+        }
       }
     }
   }
@@ -597,9 +598,9 @@ TEST(PresburgerRelationTest, mergeAndCompose) {
   EXPECT_EQ(zeroM.getNumDomainVars(), 0u);
   EXPECT_EQ(zeroM.getNumRangeVars(), 0u);
   EXPECT_EQ(zeroM.getNumSymbolVars(), 2u);
-  EXPECT_TRUE(zeroM.containsPoint({0, 1}));
-  EXPECT_FALSE(zeroM.containsPoint({0, 0}));
-  EXPECT_FALSE(zeroM.containsPoint({-1, 1}));
+  EXPECT_TRUE(zeroM.containsPoint(ArrayRef<int64_t>{0, 1}));
+  EXPECT_FALSE(zeroM.containsPoint(ArrayRef<int64_t>{0, 0}));
+  EXPECT_FALSE(zeroM.containsPoint(ArrayRef<int64_t>{-1, 1}));
 
   // 5. Without identifiers, follow positional compose convention.
   PresburgerSpace noIdSpace = PresburgerSpace::getRelationSpace(1, 1, 1);

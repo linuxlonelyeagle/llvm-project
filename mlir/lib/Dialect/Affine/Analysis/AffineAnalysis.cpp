@@ -16,6 +16,7 @@
 #include "mlir/Analysis/Presburger/PresburgerRelation.h"
 #include "mlir/Analysis/Presburger/PresburgerSpace.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Affine/Analysis/AffineValueAnalysis.h"
 #include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
 #include "mlir/Dialect/Affine/Analysis/Utils.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -259,37 +260,21 @@ void mlir::affine::getReachableAffineApplyOps(
 LogicalResult mlir::affine::getIndexSet(MutableArrayRef<Operation *> ops,
                                         FlatAffineValueConstraints *domain) {
   SmallVector<Value, 4> indices;
-  SmallVector<Operation *, 8> loopOps;
-  size_t numDims = 0;
+  extractInductionVars(ops, indices);
+  *domain = FlatAffineValueConstraints(indices.size(), /*numSymbols=*/0,
+                                       /*numLocals=*/0, indices);
   for (Operation *op : ops) {
-    if (!isa<AffineForOp, AffineIfOp, AffineParallelOp>(op)) {
+    if (isa<AffineForOp, AffineParallelOp>(op)) {
+      if (failed(addAffineLoopDomain(*domain, op)))
+        return failure();
+    } else if (AffineIfOp ifOp = dyn_cast<AffineIfOp>(op)) {
+      if (failed(addAffineIfDomain(*domain, ifOp)))
+        return failure();
+    } else {
       LLVM_DEBUG(llvm::dbgs() << "getIndexSet only handles affine.for/if/"
                                  "parallel ops");
       return failure();
     }
-    if (AffineForOp forOp = dyn_cast<AffineForOp>(op)) {
-      loopOps.push_back(forOp);
-      // An AffineForOp retains only 1 induction variable.
-      numDims += 1;
-    } else if (AffineParallelOp parallelOp = dyn_cast<AffineParallelOp>(op)) {
-      loopOps.push_back(parallelOp);
-      numDims += parallelOp.getNumDims();
-    }
-  }
-  extractInductionVars(loopOps, indices);
-  // Reset while associating Values in 'indices' to the domain.
-  *domain = FlatAffineValueConstraints(numDims, /*numSymbols=*/0,
-                                       /*numLocals=*/0, indices);
-  for (Operation *op : ops) {
-    // Add constraints from forOp's bounds.
-    if (AffineForOp forOp = dyn_cast<AffineForOp>(op)) {
-      if (failed(domain->addAffineForOpDomain(forOp)))
-        return failure();
-    } else if (auto ifOp = dyn_cast<AffineIfOp>(op)) {
-      domain->addAffineIfOpDomain(ifOp);
-    } else if (auto parallelOp = dyn_cast<AffineParallelOp>(op))
-      if (failed(domain->addAffineParallelOpDomain(parallelOp)))
-        return failure();
   }
   return success();
 }
@@ -890,7 +875,7 @@ DependenceResult mlir::affine::checkAccessDependence(
 
 /// Gathers dependence components for dependences between all ops in loop nest
 /// rooted at 'forOp' at loop depths in range [1, maxLoopDepth].
-void mlir::affine::getDependenceComponents(
+LogicalResult mlir::affine::getDependenceComponents(
     AffineForOp forOp, unsigned maxLoopDepth,
     std::vector<SmallVector<DependenceComponent, 2>> *depCompsVec) {
   // Collect all load and store ops in loop nest rooted at 'forOp'.
@@ -915,9 +900,12 @@ void mlir::affine::getDependenceComponents(
         DependenceResult result = checkMemrefAccessDependence(
             srcAccess, dstAccess, d, /*dependenceConstraints=*/nullptr,
             &depComps);
+        if (result.value == DependenceResult::Failure)
+          return failure();
         if (hasDependence(result))
           depCompsVec->push_back(std::move(depComps));
       }
     }
   }
+  return success();
 }
