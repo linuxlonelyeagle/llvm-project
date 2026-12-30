@@ -260,20 +260,41 @@ void mlir::affine::getReachableAffineApplyOps(
 LogicalResult mlir::affine::getIndexSet(MutableArrayRef<Operation *> ops,
                                         FlatAffineValueConstraints *domain) {
   SmallVector<Value, 4> indices;
-  extractInductionVars(ops, indices);
-  *domain = FlatAffineValueConstraints(indices.size(), /*numSymbols=*/0,
-                                       /*numLocals=*/0, indices);
+  SmallVector<Operation *, 8> loopOps;
+  size_t numDims = 0;
   for (Operation *op : ops) {
-    if (isa<AffineForOp, AffineParallelOp>(op)) {
-      if (failed(addAffineLoopDomain(*domain, op)))
-        return failure();
-    } else if (AffineIfOp ifOp = dyn_cast<AffineIfOp>(op)) {
-      if (failed(addAffineIfDomain(*domain, ifOp)))
-        return failure();
-    } else {
+    if (!isa<AffineForOp, AffineIfOp, AffineParallelOp>(op)) {
       LLVM_DEBUG(llvm::dbgs() << "getIndexSet only handles affine.for/if/"
                                  "parallel ops");
       return failure();
+    }
+    if (AffineForOp forOp = dyn_cast<AffineForOp>(op)) {
+      loopOps.push_back(forOp);
+      // An AffineForOp retains only 1 induction variable.
+      numDims += 1;
+    } else if (AffineParallelOp parallelOp = dyn_cast<AffineParallelOp>(op)) {
+      loopOps.push_back(parallelOp);
+      numDims += parallelOp.getNumDims();
+    }
+  }
+  extractInductionVars(loopOps, indices);
+  // Reset while associating Values in 'indices' to the domain.
+  *domain = FlatAffineValueConstraints(numDims, /*numSymbols=*/0,
+                                       /*numLocals=*/0, indices);
+  for (Operation *op : ops) {
+    // Add constraints from forOp's bounds.
+    if (AffineForOp forOp = dyn_cast<AffineForOp>(op)) {
+      if (failed(domain->addAffineForOpDomain(forOp)))
+        return failure();
+    } else if (AffineIfOp ifOp = dyn_cast<AffineIfOp>(op)) {
+      // Compose affine.apply operands and reject unregistered derived dims so
+      // flat analysis does not introduce free dimensions or assert on
+      // semi-affine integer sets.
+      if (failed(addAffineIfDomain(*domain, ifOp)))
+        return failure();
+    } else if (AffineParallelOp parallelOp = dyn_cast<AffineParallelOp>(op)) {
+      if (failed(domain->addAffineParallelOpDomain(parallelOp)))
+        return failure();
     }
   }
   return success();

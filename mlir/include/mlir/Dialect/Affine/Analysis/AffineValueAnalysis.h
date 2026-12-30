@@ -132,13 +132,19 @@ public:
   /// Returns the number of registered piecewise min/max definitions.
   unsigned getNumMinMaxDefs() const { return minMaxDefs.size(); }
 
+  /// Returns true if any non-symbolic affine.min/affine.max definition was
+  /// encountered, including loop bounds eliminated by polarity projection.
+  bool hasProcessedMinMax() const { return sawMinMaxDef; }
+
 private:
   /// Precomposed definition of a registered non-symbolic affine.min/max op.
   struct MinMaxDef {
     Value value;
     AffineMap map;
-    SmallVector<Value, 4> operands;
-    bool isMax = false;
+    SmallVector<Value, 2> operands;
+
+    /// Returns true if the registered value is defined by affine.max.
+    bool isMax() const;
   };
 
   friend LogicalResult addAffineLoopDomain(FlatAffineValueConstraints &domain,
@@ -158,12 +164,16 @@ private:
   eliminateConvexDefsByPolarity(FlatAffineValueConstraints &cst,
                                 SmallVectorImpl<MinMaxDef> &defs);
 
-  /// Enumerate disjoint branches under the supplied limits. Without piecewise
-  /// options, include ties in every branch for the single-polyhedron check.
+  /// Recursively expand each min/max definition by selecting one candidate
+  /// at a time and discarding infeasible branches.
+  ///
+  /// With `piecewiseOptions`, assign ties to the first matching candidate
+  /// to keep branches disjoint. Otherwise, allow overlapping branches so
+  /// that a single branch may cover the entire domain.
   static LogicalResult
-  expandMinMaxDefs(const FlatAffineValueConstraints &curCst,
-                   ArrayRef<MinMaxDef> defs, unsigned defIndex,
-                   const Options *piecewise, unsigned &visitedNodes,
+  expandMinMaxDefs(const FlatAffineValueConstraints &constraints,
+                   ArrayRef<MinMaxDef> defs, const Options *piecewiseOptions,
+                   unsigned &visitedNodes,
                    SmallVectorImpl<FlatAffineValueConstraints> &branches);
 
   LogicalResult addAffineLoopOpDomain(Operation *op);
@@ -175,6 +185,7 @@ private:
   FlatAffineValueConstraints baseCst;
   SmallVector<MinMaxDef, 4> minMaxDefs;
   Options options;
+  bool sawMinMaxDef = false;
 };
 } // namespace affine
 } // namespace mlir

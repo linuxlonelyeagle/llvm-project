@@ -2627,7 +2627,8 @@ static AffineIfOp createSeparationCondition(MutableArrayRef<AffineForOp> loops,
   FlatAffineValueConstraints cst;
   SmallVector<Operation *, 8> ops;
   llvm::append_range(ops, loops);
-  (void)getIndexSet(ops, &cst);
+  if (failed(getIndexSet(ops, &cst)))
+    return nullptr;
 
   // Remove constraints that are independent of these loop IVs.
   cst.removeIndependentConstraints(/*pos=*/0, /*num=*/loops.size());
@@ -2712,7 +2713,8 @@ createFullTiles(MutableArrayRef<AffineForOp> inputNest,
       return failure();
     }
     SmallVector<Operation *, 1> loopOp{loop.getOperation()};
-    (void)getIndexSet(loopOp, &cst);
+    if (failed(getIndexSet(loopOp, &cst)))
+      return failure();
     // We will mark everything other than this loop IV as symbol for getting a
     // pair of <lb, ub> with a constant difference.
     cst.setDimSymbolSeparation(cst.getNumDimAndSymbolVars() - 1);

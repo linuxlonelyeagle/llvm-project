@@ -45,9 +45,9 @@ constexpr unsigned kMaxLoopBoundMinMaxDefs = 128;
 /// Limit the search for one branch covering the entire loop domain.
 constexpr unsigned kMaxSinglePolyNodes = 64;
 
-/// Maximum cumulative inequality rows produced by Fourier-Motzkin polarity
-/// projection for a single loop op before deferring to exact branching.
-constexpr unsigned kMaxPolarityProjectedRows = 1024;
+/// Maximum number of new inequalities budgeted for Fourier-Motzkin
+/// projection across all min/max definitions of a single loop op.
+constexpr unsigned kMaxProjectionBudget = 1024;
 } // namespace
 
 /// Composes affine.apply definitions into `map` and `operands`, then
@@ -90,6 +90,10 @@ static LogicalResult addRawLoopDomain(FlatAffineValueConstraints &cst,
   return failure();
 }
 
+bool AffineValueAnalysis::MinMaxDef::isMax() const {
+  return isa<AffineMaxOp>(value.getDefiningOp());
+}
+
 LogicalResult AffineValueAnalysis::collectValueDefs(
     FlatAffineValueConstraints &cst, Value val,
     SmallVectorImpl<MinMaxDef> &defs, unsigned maxDefs, unsigned maxDepth,
@@ -104,8 +108,7 @@ LogicalResult AffineValueAnalysis::collectValueDefs(
   Operation *defOp = val.getDefiningOp();
   if (AffineApplyOp applyOp = dyn_cast_or_null<AffineApplyOp>(defOp)) {
     AffineMap map = applyOp.getAffineMap();
-    SmallVector<Value, 4> operands(applyOp.getOperands().begin(),
-                                   applyOp.getOperands().end());
+    SmallVector<Value> operands(applyOp.getOperands());
     composeAndSimplifyAffineMap(map, operands);
     for (Value operand : operands) {
       if (failed(collectValueDefs(cst, operand, defs, maxDefs, maxDepth,
@@ -119,8 +122,7 @@ LogicalResult AffineValueAnalysis::collectValueDefs(
     AffineMap map = isa<AffineMinOp>(defOp)
                         ? cast<AffineMinOp>(defOp).getAffineMap()
                         : cast<AffineMaxOp>(defOp).getAffineMap();
-    SmallVector<Value, 4> operands(defOp->operand_begin(),
-                                   defOp->operand_end());
+    SmallVector<Value> operands(defOp->getOperands());
     composeAndSimplifyAffineMap(map, operands);
     if (map.getNumResults() == 0)
       return failure();
@@ -137,11 +139,13 @@ LogicalResult AffineValueAnalysis::collectValueDefs(
     // Locals cannot carry SSA identifiers. Use a temporary dimension while
     // building constraints, then eliminate it or convert it to a local.
     cst.appendDimVar(val);
-    defs.push_back(
-        MinMaxDef{val, map, std::move(operands), isa<AffineMaxOp>(defOp)});
+    defs.push_back(MinMaxDef{val, map, std::move(operands)});
     return success();
   }
 
+  // A loop bound may reference an outer IV missing from the domain.
+  // Recursively add the outer loop's bounds unless the caller has already
+  // registered the IV, for example to keep a tile IV free.
   if (allowOuterLoopIVs) {
     if (AffineForOp outerFor = getForInductionVarOwner(val)) {
       cst.appendDimVar(val);
@@ -153,6 +157,8 @@ LogicalResult AffineValueAnalysis::collectValueDefs(
     }
   }
 
+  // Any remaining value must be a valid affine symbol. If its value is
+  // constant, also record the equality that fixes it to that constant.
   return addValidSymbolToCst(cst, val);
 }
 
@@ -163,7 +169,7 @@ LogicalResult AffineValueAnalysis::collectLoopBoundDefs(
   auto collectMap = [&](AffineMap map, ValueRange operands) -> LogicalResult {
     if (map.isSingleConstant())
       return success();
-    SmallVector<Value, 4> composedOperands(operands.begin(), operands.end());
+    SmallVector<Value> composedOperands(operands.begin(), operands.end());
     composeAndSimplifyAffineMap(map, composedOperands);
     for (Value operand : composedOperands) {
       if (failed(collectValueDefs(cst, operand, defs, maxDefs, maxDepth,
@@ -199,28 +205,73 @@ LogicalResult AffineValueAnalysis::collectLoopBoundDefs(
   return failure();
 }
 
-/// Eliminates newly registered min/max temporary dimensions whose matrix column
-/// polarity allows exact one-sided relaxation and projection. Processes `defs`
-/// in reverse topological order so relaxed bounds propagate to dependencies,
-/// while keeping any definition referenced by an un-eliminated definition.
+namespace {
+/// How a temporary dimension is constrained before adding its definition.
+struct VariableBounds {
+  VariableBounds(const IntegerRelation &cst, unsigned pos) {
+    hasEquality =
+        cst.findConstraintWithNonZeroAt(pos, /*isEq=*/true).has_value();
+
+    // TODO: Consider exposing IntegerRelation::getNumLowerAndUpperBounds(pos)
+    // to share this count with getBestVarToEliminate.
+    for (unsigned row = 0, end = cst.getNumInequalities(); row < end; ++row) {
+      const DynamicAPInt &coeff = cst.atIneq(row, pos);
+      if (coeff > 0)
+        ++lowerBounds;
+      else if (coeff < 0)
+        ++upperBounds;
+    }
+  }
+
+  /// Count the inequalities that bound the variable from either side.
+  unsigned numBounds() const { return lowerBounds + upperBounds; }
+
+  bool empty() const { return !hasEquality && numBounds() == 0; }
+
+  /// Check whether relaxing the definition of x preserves the projection
+  /// onto the remaining variables.
+  ///
+  /// For x = max(a, b), the relaxation adds lower bounds x >= a and x >= b.
+  /// Lowering x to max(a, b) preserves all pre-existing upper bounds.
+  /// For x = min(a, b), the relaxation adds upper bounds x <= a and x <= b.
+  /// Raising x to min(a, b) preserves all pre-existing lower bounds.
+  bool canRelax(bool isMax) const {
+    if (hasEquality)
+      return false;
+
+    return isMax ? lowerBounds == 0 : upperBounds == 0;
+  }
+
+  /// Whether any equality has a nonzero coefficient on the temporary x.
+  bool hasEquality;
+
+  /// Number of inequalities a*x + b >= 0 with a > 0, which bound x from below.
+  unsigned lowerBounds = 0;
+
+  /// Number of inequalities a*x + b >= 0 with a < 0, which bound x from above.
+  unsigned upperBounds = 0;
+};
+} // namespace
+
+/// Visit users before their operands so each projection exposes the next
+/// set of bounds. Keep definitions that still require branch expansion.
 LogicalResult AffineValueAnalysis::eliminateConvexDefsByPolarity(
     FlatAffineValueConstraints &cst, SmallVectorImpl<MinMaxDef> &defs) {
   if (defs.empty())
     return success();
 
-  SmallVector<MinMaxDef, 4> remainingReversed;
-  llvm::SmallDenseSet<Value, 8> pinnedValues;
-  unsigned remainingProjectedRows = kMaxPolarityProjectedRows;
+  unsigned remainingProjectionBudget = kMaxProjectionBudget;
 
-  auto pinDef = [&](MinMaxDef &def) {
-    for (Value operand : def.operands)
-      pinnedValues.insert(operand);
-    remainingReversed.push_back(std::move(def));
+  // A value stays live if a min/max definition retained for branch expansion
+  // needs it, even when no constraint in cst references it.
+  llvm::SmallDenseSet<Value> liveValues;
+  auto markOperandsLive = [&](const MinMaxDef &def) {
+    liveValues.insert(def.operands.begin(), def.operands.end());
   };
 
-  for (MinMaxDef &def : llvm::reverse(defs)) {
-    if (pinnedValues.contains(def.value)) {
-      pinDef(def);
+  for (const MinMaxDef &def : llvm::reverse(defs)) {
+    if (liveValues.contains(def.value)) {
+      markOperandsLive(def);
       continue;
     }
 
@@ -228,129 +279,115 @@ LogicalResult AffineValueAnalysis::eliminateConvexDefsByPolarity(
     if (!cst.findVar(def.value, &pos))
       return failure();
 
-    bool hasEq = false;
-    for (unsigned r = 0, e = cst.getNumEqualities(); r < e; ++r) {
-      if (cst.atEq(r, pos) != 0) {
-        hasEq = true;
-        break;
+    VariableBounds bounds(cst, pos);
+    if (bounds.empty()) {
+      cst.removeVar(pos);
+      continue;
+    }
+
+    // A single candidate fixes the result exactly, regardless of its uses.
+    BoundType type = BoundType::EQ;
+    unsigned numCandidates = def.map.getNumResults();
+    if (numCandidates > 1) {
+      bool isMax = def.isMax();
+      if (!bounds.canRelax(isMax)) {
+        markOperandsLive(def);
+        continue;
       }
+
+      // Fourier-Motzkin pairs each existing bound with every candidate.
+      unsigned numBounds = bounds.numBounds();
+      if (numBounds > remainingProjectionBudget / numCandidates) {
+        markOperandsLive(def);
+        continue;
+      }
+      remainingProjectionBudget -= numBounds * numCandidates;
+      type = isMax ? BoundType::LB : BoundType::UB;
     }
 
-    unsigned numPos = 0;
-    unsigned numNeg = 0;
-    for (unsigned r = 0, e = cst.getNumInequalities(); r < e; ++r) {
-      const DynamicAPInt &coeff = cst.atIneq(r, pos);
-      if (coeff > 0)
-        ++numPos;
-      else if (coeff < 0)
-        ++numNeg;
-    }
-
-    // Drop an unconstrained temporary dimension directly.
-    if (!hasEq && numPos == 0 && numNeg == 0) {
-      cst.projectOut(pos);
-      continue;
-    }
-
-    // A single-result min/max is an exact equality.
-    unsigned numResults = def.map.getNumResults();
-    if (numResults == 1) {
-      AffineMap alignedMap = cst.computeAlignedMap(def.map, def.operands);
-      if (failed(cst.addBound(BoundType::EQ, pos, alignedMap,
-                              /*isClosedBound=*/true)))
-        return failure();
-      cst.projectOut(pos);
-      continue;
-    }
-
-    // In rows of the form ax + b >= 0, increasing x relaxes positive
-    // uses and decreasing x relaxes negative uses. With no equalities,
-    // x <= min(a, b) or x >= max(a, b) then suffices for projection.
-    if (hasEq || (def.isMax ? numPos : numNeg)) {
-      pinDef(def);
-      continue;
-    }
-
-    // Guard against exponential Fourier-Motzkin row growth across chains/sums.
-    unsigned numUses = def.isMax ? numNeg : numPos;
-    if (numUses > remainingProjectedRows / numResults) {
-      pinDef(def);
-      continue;
-    }
-    remainingProjectedRows -= numUses * numResults;
-
-    // `def.map` is SSA-acyclic, so addBound introduces unit (+/-1) coefficients
-    // on `pos` and no equalities, making Fourier-Motzkin projection
-    // integer-exact.
-    AffineMap alignedMap = cst.computeAlignedMap(def.map, def.operands);
-    BoundType boundType = def.isMax ? BoundType::LB : BoundType::UB;
-    if (failed(cst.addBound(boundType, pos, alignedMap,
-                            /*isClosedBound=*/true)))
+    // The new bounds have unit coefficients on the result, so projection
+    // preserves exactly the integer solutions.
+    AffineMap map = cst.computeAlignedMap(def.map, def.operands);
+    if (failed(cst.addBound(type, pos, map, /*isClosedBound=*/true)))
       return failure();
     cst.projectOut(pos);
   }
 
-  std::reverse(remainingReversed.begin(), remainingReversed.end());
-  defs = std::move(remainingReversed);
+  // Only the remaining dimensions need definitions for branch expansion.
+  ArrayRef<Identifier> remainingDims = cst.getIds(VarKind::SetDim);
+  llvm::erase_if(defs, [&](const MinMaxDef &def) {
+    return !llvm::is_contained(remainingDims, Identifier(def.value));
+  });
   return success();
 }
 
 LogicalResult AffineValueAnalysis::expandMinMaxDefs(
-    const FlatAffineValueConstraints &curCst, ArrayRef<MinMaxDef> defs,
-    unsigned defIndex, const Options *piecewise, unsigned &visitedNodes,
+    const FlatAffineValueConstraints &constraints, ArrayRef<MinMaxDef> defs,
+    const Options *piecewiseOptions, unsigned &visitedNodes,
     SmallVectorImpl<FlatAffineValueConstraints> &branches) {
-  if (defIndex == defs.size()) {
-    // The number of non-empty branches can grow exponentially. Fail the
-    // expansion if keeping this branch would exceed the limit, since dropping
-    // it would omit valid integer points.
-    if (piecewise && branches.size() >= piecewise->maxBranches)
+  if (defs.empty()) {
+    // Count only complete, non-empty branches against the output limit.
+    // Dropping a branch would omit valid integer points.
+    if (piecewiseOptions && branches.size() >= piecewiseOptions->maxBranches)
       return failure();
-    branches.push_back(curCst);
+    branches.push_back(constraints);
     return success();
   }
 
-  const MinMaxDef &def = defs[defIndex];
-  unsigned rPos = 0;
-  if (!curCst.findVar(def.value, &rPos))
+  const MinMaxDef &def = defs.front();
+  unsigned resultPos = 0;
+  if (!constraints.findVar(def.value, &resultPos))
     return failure();
-  AffineMap alignedMap = curCst.computeAlignedMap(def.map, def.operands);
-  unsigned numResults = alignedMap.getNumResults();
-  BoundType cmpType = def.isMax ? BoundType::LB : BoundType::UB;
+  AffineMap alignedMap = constraints.computeAlignedMap(def.map, def.operands);
+  BoundType boundType = def.isMax() ? BoundType::LB : BoundType::UB;
+  unsigned maxNodes =
+      piecewiseOptions ? piecewiseOptions->maxNodes : kMaxSinglePolyNodes;
 
-  // Each row gives the constraints for one branch of x = max(a, b, c).
+  // A covering branch must include ties. For example, the branch x = i
+  // covers x = max(1, i) for all i >= 1 only if it includes i = 1.
+  bool allowTiesWithEarlierCandidates = !piecewiseOptions;
+
+  // Disjoint branches for x = max(a, b, c). Reverse the inequalities for min.
   //
   //   Branch 0    x = a    x >= b   x >= c
   //   Branch 1    x > a    x = b    x >= c
   //   Branch 2    x > a    x > b    x = c
-  //
-  // Strict comparisons with earlier candidates give ties to the first one.
-  // For min, reverse the inequalities. When proving a single polyhedron,
-  // include ties in every candidate so max(1, i) can reduce to i for i >= 1.
-  unsigned maxNodes = piecewise ? piecewise->maxNodes : kMaxSinglePolyNodes;
-  for (unsigned b = 0; b < numResults; ++b) {
+  for (unsigned candidate = 0, numCandidates = alignedMap.getNumResults();
+       candidate < numCandidates; ++candidate) {
+    // Every attempted candidate consumes a node, even if it is infeasible.
     if (visitedNodes >= maxNodes)
       return failure();
     ++visitedNodes;
 
-    FlatAffineValueConstraints branchCst = curCst;
-    if (b > 0 &&
-        failed(branchCst.addBound(cmpType, rPos, alignedMap.getSliceMap(0, b),
-                                  /*isClosedBound=*/piecewise == nullptr)))
-      return failure();
-    if (failed(branchCst.addBound(BoundType::EQ, rPos,
-                                  alignedMap.getSliceMap(b, 1),
-                                  /*isClosedBound=*/true)))
-      return failure();
-    if (b + 1 < numResults &&
-        failed(branchCst.addBound(
-            cmpType, rPos, alignedMap.getSliceMap(b + 1, numResults - b - 1),
-            /*isClosedBound=*/true)))
+    FlatAffineValueConstraints branch = constraints;
+
+    // For disjoint branches, earlier candidates win ties.
+    if (candidate > 0) {
+      AffineMap earlier = alignedMap.getSliceMap(0, candidate);
+      if (failed(branch.addBound(boundType, resultPos, earlier,
+                                 allowTiesWithEarlierCandidates)))
+        return failure();
+    }
+
+    // Set the result equal to the selected candidate.
+    AffineMap selected = alignedMap.getSliceMap(candidate, 1);
+    if (failed(branch.addBound(BoundType::EQ, resultPos, selected,
+                               /*isClosedBound=*/true)))
       return failure();
 
-    if (branchCst.isIntegerEmpty())
+    // Both modes allow ties with later candidates.
+    if (candidate + 1 < numCandidates) {
+      AffineMap later =
+          alignedMap.getSliceMap(candidate + 1, numCandidates - candidate - 1);
+      if (failed(branch.addBound(boundType, resultPos, later,
+                                 /*isClosedBound=*/true)))
+        return failure();
+    }
+
+    if (branch.isIntegerEmpty())
       continue;
 
-    if (failed(expandMinMaxDefs(branchCst, defs, defIndex + 1, piecewise,
+    if (failed(expandMinMaxDefs(branch, defs.drop_front(), piecewiseOptions,
                                 visitedNodes, branches)))
       return failure();
   }
@@ -389,18 +426,18 @@ findCoveringBranch(MutableArrayRef<FlatAffineValueConstraints> branches) {
 LogicalResult
 mlir::affine::addAffineLoopDomain(FlatAffineValueConstraints &domain,
                                   Operation *op) {
-  FlatAffineValueConstraints working = domain;
+  FlatAffineValueConstraints candidate = domain;
   SmallVector<AffineValueAnalysis::MinMaxDef, 4> newDefs;
   if (failed(AffineValueAnalysis::collectLoopBoundDefs(
-          working, op, newDefs, kMaxLoopBoundMinMaxDefs,
+          candidate, op, newDefs, kMaxLoopBoundMinMaxDefs,
           kMaxSinglePolyTraversalDepth, /*allowOuterLoopIVs=*/true)))
     return failure();
 
-  if (failed(addRawLoopDomain(working, op)))
+  if (failed(addRawLoopDomain(candidate, op)))
     return failure();
 
-  if (failed(
-          AffineValueAnalysis::eliminateConvexDefsByPolarity(working, newDefs)))
+  if (failed(AffineValueAnalysis::eliminateConvexDefsByPolarity(candidate,
+                                                                newDefs)))
     return failure();
 
   if (!newDefs.empty()) {
@@ -408,35 +445,35 @@ mlir::affine::addAffineLoopDomain(FlatAffineValueConstraints &domain,
     SmallVector<FlatAffineValueConstraints, 1> branches;
     unsigned visitedNodes = 0;
     if (failed(AffineValueAnalysis::expandMinMaxDefs(
-            working, newDefs, /*defIndex=*/0, /*piecewise=*/nullptr,
-            visitedNodes, branches)))
+            candidate, newDefs, /*piecewiseOptions=*/nullptr, visitedNodes,
+            branches)))
       return failure();
 
     if (branches.empty()) {
       // Retain the original dimensions and symbols in an empty domain.
-      working.clearConstraints();
-      working.removeVarRange(VarKind::Local, 0, working.getNumLocalVars());
-      SmallVector<int64_t, 8> unsat(working.getNumCols(), 0);
+      candidate.clearConstraints();
+      candidate.removeVarRange(VarKind::Local, 0, candidate.getNumLocalVars());
+      SmallVector<int64_t, 8> unsat(candidate.getNumCols(), 0);
       unsat.back() = -1;
-      working.addInequality(unsat);
+      candidate.addInequality(unsat);
     } else {
       FlatAffineValueConstraints *cover = findCoveringBranch(branches);
       if (!cover)
         return failure();
-      working = std::move(*cover);
+      candidate = std::move(*cover);
     }
 
     // Each temporary is either unconstrained or fixed by a unit equality.
     for (const AffineValueAnalysis::MinMaxDef &def : llvm::reverse(newDefs)) {
       unsigned pos = 0;
-      if (!working.findVar(def.value, &pos))
+      if (!candidate.findVar(def.value, &pos))
         return failure();
-      working.projectOut(pos);
+      candidate.projectOut(pos);
     }
-    working.removeRedundantConstraints();
+    candidate.removeRedundantConstraints();
   }
 
-  domain = std::move(working);
+  domain = std::move(candidate);
   return success();
 }
 
@@ -479,6 +516,8 @@ mlir::affine::addAffineIfDomain(FlatAffineValueConstraints &domain,
 AffineValueAnalysis::AffineValueAnalysis(
     const FlatAffineValueConstraints &domain, Options options)
     : baseCst(domain), options(options) {
+  // Value registration uses IDs to look up SSA values. Only enable IDs when
+  // needed because resetIds() clears existing IV and symbol bindings.
   if (!baseCst.getSpace().isUsingIds())
     baseCst.resetIds();
 }
@@ -486,7 +525,7 @@ AffineValueAnalysis::AffineValueAnalysis(
 FailureOr<AffineValueAnalysis>
 AffineValueAnalysis::createForOps(ArrayRef<Operation *> ops,
                                   Operation *accessOp, Options options) {
-  SmallVector<Value, 4> indices;
+  SmallVector<Value> indices;
   extractInductionVars(ops, indices);
   FlatAffineValueConstraints initCst(indices.size(), /*numSymbols=*/0,
                                      /*numLocals=*/0, indices);
@@ -510,6 +549,8 @@ LogicalResult AffineValueAnalysis::registerValues(ValueRange values) {
       return failure();
     }
   }
+  if (minMaxDefs.size() > numDefs)
+    sawMinMaxDef = true;
   return success();
 }
 
@@ -528,13 +569,21 @@ LogicalResult AffineValueAnalysis::addAffineLoopOpDomain(Operation *op) {
   SmallVector<MinMaxDef, 4> newDefs;
   unsigned maxLoopDefs =
       std::max(kMaxLoopBoundMinMaxDefs, options.maxMinMaxOps);
+
+  // createForOps already registered all enclosing IVs as dimensions, so
+  // there is no need to collect outer loop bounds recursively.
   if (failed(collectLoopBoundDefs(baseCst, op, newDefs, maxLoopDefs,
                                   options.maxTraversalDepth,
                                   /*allowOuterLoopIVs=*/false)))
     return failure();
 
+  // With min/max results registered as temporary dimensions, the standard
+  // loop domain builder can use them directly in the bound constraints.
   if (failed(addRawLoopDomain(baseCst, op)))
     return failure();
+
+  if (!newDefs.empty())
+    sawMinMaxDef = true;
 
   // Eliminate convex loop bounds before charging the piecewise min/max budget.
   if (failed(eliminateConvexDefsByPolarity(baseCst, newDefs)))
@@ -594,12 +643,12 @@ LogicalResult AffineValueAnalysis::expand(
   if (baseCst.isIntegerEmpty())
     return success();
   unsigned visitedNodes = 0;
-  return expandMinMaxDefs(baseCst, minMaxDefs, /*defIndex=*/0, &options,
-                          visitedNodes, branches);
+  return expandMinMaxDefs(baseCst, minMaxDefs, &options, visitedNodes,
+                          branches);
 }
 
 LogicalResult AffineValueAnalysis::buildDomainSet(PresburgerSet &domain) const {
-  SmallVector<FlatAffineValueConstraints, 4> branches;
+  SmallVector<FlatAffineValueConstraints, 1> branches;
   if (failed(expand(branches)))
     return failure();
 
@@ -616,8 +665,7 @@ LogicalResult
 AffineValueAnalysis::buildAccessRelation(const AffineValueMap &accessValueMap,
                                          PresburgerRelation &rel) {
   AffineMap composedMap = accessValueMap.getAffineMap();
-  SmallVector<Value, 8> composedOperands(accessValueMap.getOperands().begin(),
-                                         accessValueMap.getOperands().end());
+  SmallVector<Value> composedOperands(accessValueMap.getOperands());
   composeAndSimplifyAffineMap(composedMap, composedOperands);
 
   if (failed(registerValues(composedOperands)))
@@ -628,7 +676,7 @@ AffineValueAnalysis::buildAccessRelation(const AffineValueMap &accessValueMap,
     if (!baseCst.containsVar(operand))
       return failure();
 
-  SmallVector<FlatAffineValueConstraints, 4> branches;
+  SmallVector<FlatAffineValueConstraints, 1> branches;
   if (failed(expand(branches)))
     return failure();
 

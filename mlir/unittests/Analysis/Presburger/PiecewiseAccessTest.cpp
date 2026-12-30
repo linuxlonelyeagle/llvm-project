@@ -743,30 +743,63 @@ TEST(PiecewiseAccessTest, SplitOnlyWhenAccessUsesMinValue) {
   ASSERT_EQ(accesses.size(), 2u);
   SmallVector<Value, 4> ivs = getLoopIVs(loops);
 
-  // Tiling must see the coupling between i and j in the projected bounds.
-  affine::FlatAffineValueConstraints flat;
-  ASSERT_TRUE(succeeded(affine::getIndexSet(loops, &flat)));
+  // Flat getIndexSet does not expand IV-dependent min/max bounds, while
+  // addAffineLoopDomain projects them directly so tiling sees i/j coupling.
+  affine::FlatAffineValueConstraints rawFlat;
+  EXPECT_TRUE(failed(affine::getIndexSet(loops, &rawFlat)));
+
+  affine::FlatAffineValueConstraints flat(ivs.size(), /*numSymbols=*/0,
+                                          /*numLocals=*/0, ivs);
+  for (Operation *loop : loops)
+    ASSERT_TRUE(succeeded(affine::addAffineLoopDomain(flat, loop)));
   ASSERT_EQ(flat.getNumDimVars(), 2u);
   EXPECT_EQ(flat.getNumLocalVars(), 0u);
   EXPECT_FALSE(flat.isHyperRectangular(0, 2));
+
+  // PresburgerSet getIndexSet succeeds directly with zero remaining splits.
+  PresburgerSet domain =
+      PresburgerSet::getEmpty(PresburgerSpace::getSetSpace());
+  ASSERT_TRUE(succeeded(affine::getIndexSet(loops, domain)));
+  EXPECT_EQ(domain.getNumDisjuncts(), 1u);
+  SmallVector<int64_t, 4> domPt;
+  verifyIdsAndBindSymbols(domain, VarKind::SetDim, ivs, {}, domPt);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  for (int64_t i : llvm::seq<int64_t>(0, 5)) {
+    domPt[0] = i;
+    int64_t x = std::min<int64_t>(i + 1, 3);
+    for (int64_t j : llvm::seq<int64_t>(0, 6)) {
+      domPt[1] = j;
+      EXPECT_EQ(domain.containsPoint(domPt), j < 2 * x - 1);
+    }
+  }
 
   FailureOr<affine::AffineValueAnalysis> analysis =
       affine::AffineValueAnalysis::createForOps(loops);
   ASSERT_TRUE(succeeded(analysis));
   EXPECT_EQ(analysis->getNumMinMaxDefs(), 0u);
   for (Operation *op : accesses) {
-    affine::AffineValueMap map;
-    affine::MemRefAccess(op).getAccessMap(&map);
-    PresburgerRelation rel =
-        PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
-    ASSERT_TRUE(succeeded(analysis->buildAccessRelation(map, rel)));
     bool usesMin = op == accesses.back();
-    EXPECT_EQ(rel.getNumDisjuncts(), usesMin ? 2u : 1u);
     auto expected = [usesMin](int64_t i, int64_t j, int64_t a, int64_t b) {
       int64_t x = std::min<int64_t>(i + 1, 3);
       return j < 2 * x - 1 && a == i && b == (usesMin ? x : j);
     };
+
+    affine::AffineValueMap map;
+    affine::MemRefAccess access(op);
+    access.getAccessMap(&map);
+    PresburgerRelation rel =
+        PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+    ASSERT_TRUE(succeeded(analysis->buildAccessRelation(map, rel)));
+    EXPECT_EQ(rel.getNumDisjuncts(), usesMin ? 2u : 1u);
     expectAccess2Dx2D(rel, ivs, {0, 4}, {0, 5}, {0, 4}, {0, 5}, expected);
+
+    // MemRefAccess fallback must succeed even when polarity projection leaves
+    // zero min/max definitions for the access that does not reference %x.
+    PresburgerRelation memRel =
+        PresburgerRelation::getEmpty(PresburgerSpace::getRelationSpace());
+    ASSERT_TRUE(succeeded(access.getAccessRelation(memRel)));
+    EXPECT_EQ(memRel.getNumDisjuncts(), usesMin ? 2u : 1u);
+    expectAccess2Dx2D(memRel, ivs, {0, 4}, {0, 5}, {0, 4}, {0, 5}, expected);
   }
 }
 
@@ -1036,6 +1069,14 @@ TEST(PiecewiseAccessTest, CreateForOpsParallelIfAndUnsupported) {
   EXPECT_TRUE(domain.containsPoint(ArrayRef<int64_t>({2, 3})));
   EXPECT_FALSE(domain.containsPoint(ArrayRef<int64_t>({0, 1})));
   EXPECT_FALSE(domain.containsPoint(ArrayRef<int64_t>({3, 0})));
+
+  // The PresburgerSet overload follows the unit-step restriction of
+  // AffineValueAnalysis even when the flat builder accepts the loop.
+  for (Operation *memOp : ArrayRef<Operation *>(memOps).drop_front(2)) {
+    SmallVector<Operation *, 4> ops;
+    affine::getEnclosingAffineOps(*memOp, &ops);
+    EXPECT_TRUE(failed(affine::getIndexSet(ops, domain)));
+  }
 
   // Reject else-region access and non-unit-step affine.for / affine.parallel
   // in both createForOps and MemRefAccess with min/max subscripts.

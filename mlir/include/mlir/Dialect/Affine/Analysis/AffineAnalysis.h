@@ -72,21 +72,18 @@ bool isLoopMemoryParallel(AffineForOp forOp);
 void getReachableAffineApplyOps(ArrayRef<Value> operands,
                                 SmallVectorImpl<Operation *> &affineApplyOps);
 
-/// Builds a system of constraints with dimensional variables corresponding to
-/// the loop IVs of the forOps and AffineIfOp's operands appearing in
-/// that order. Bounds of the loop are used to add appropriate inequalities.
-/// Constraints from the index sets of AffineIfOp are also added. Any symbols
-/// founds in the bound operands are added as symbols in the system. Returns
-/// failure for the yet unimplemented cases. `ops` accepts both AffineForOp and
-/// AffineIfOp.
+/// Builds a single constraint system for affine.for, affine.parallel and
+/// affine.if operations. Dimensions follow the loop IVs in `ops` order.
+/// Returns failure for unsupported operands, including IV-dependent
+/// affine.min and affine.max results used as loop bounds.
 //  TODO: handle non-unit strides.
 LogicalResult getIndexSet(MutableArrayRef<Operation *> ops,
                           FlatAffineValueConstraints *domain);
 
-/// Builds a PresburgerSet representing the iteration domain for `ops` (which
-/// may contain AffineForOp, AffineIfOp, and AffineParallelOp), supporting
-/// piecewise/non-convex bounds as a union of polyhedra. Returns failure for
-/// unsupported cases.
+/// Builds the iteration domain of `ops` as a union of integer polyhedra.
+/// AffineValueAnalysis expands IV-dependent min/max definitions as needed.
+/// Supply all enclosing loops in outer-to-inner order. Non-unit steps and
+/// references to unknown IVs return failure.
 LogicalResult getIndexSet(MutableArrayRef<Operation *> ops,
                           presburger::PresburgerSet &domain);
 

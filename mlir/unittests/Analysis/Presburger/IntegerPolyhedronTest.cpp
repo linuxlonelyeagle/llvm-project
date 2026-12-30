@@ -12,6 +12,7 @@
 #include "mlir/Analysis/Presburger/PWMAFunction.h"
 #include "mlir/Analysis/Presburger/Simplex.h"
 #include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
+#include "mlir/Dialect/Affine/Analysis/AffineValueAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Parser/Parser.h"
@@ -1519,9 +1520,11 @@ parseAffineLoops(MLIRContext &context, StringRef mlirStr,
   return module;
 }
 
-/// Parses a 2-loop nest from `mlirStr`, builds its index set, binds `symVals`
-/// to top-level symbol ops in IR order, and checks membership against
-/// `expected` over `iRange` x `jRange`.
+/// Parses a 2-loop nest from `mlirStr`, verifies that flat `getIndexSet` does
+/// not expand IV-dependent min/max bounds, builds the single-polyhedron domain
+/// directly via `addAffineLoopDomain`, binds `symVals` to top-level symbol ops
+/// in IR order, and checks membership against `expected` over `iRange` x
+/// `jRange`.
 static void
 expectAffineMinMaxDomain(StringRef mlirStr, std::pair<int64_t, int64_t> iRange,
                          std::pair<int64_t, int64_t> jRange,
@@ -1532,8 +1535,16 @@ expectAffineMinMaxDomain(StringRef mlirStr, std::pair<int64_t, int64_t> iRange,
   OwningOpRef<ModuleOp> module = parseAffineLoops(context, mlirStr, loops);
   ASSERT_TRUE(module);
   ASSERT_EQ(loops.size(), 2u);
-  affine::FlatAffineValueConstraints domain;
-  ASSERT_TRUE(succeeded(affine::getIndexSet(loops, &domain)));
+
+  affine::FlatAffineValueConstraints flatDomain;
+  EXPECT_TRUE(failed(affine::getIndexSet(loops, &flatDomain)));
+
+  SmallVector<Value, 4> ivs;
+  affine::extractInductionVars(loops, ivs);
+  affine::FlatAffineValueConstraints domain(ivs.size(), /*numSymbols=*/0,
+                                            /*numLocals=*/0, ivs);
+  for (Operation *op : loops)
+    ASSERT_TRUE(succeeded(affine::addAffineLoopDomain(domain, op)));
   ASSERT_EQ(domain.getNumDimVars(), 2u);
   ASSERT_EQ(domain.getNumSymbolVars(), symVals.size());
 
@@ -1561,15 +1572,24 @@ expectAffineMinMaxDomain(StringRef mlirStr, std::pair<int64_t, int64_t> iRange,
     }
 }
 
-/// Parses a 2-loop nest from `mlirStr` and asserts that `getIndexSet` fails.
+/// Parses a 2-loop nest from `mlirStr` and asserts that both flat `getIndexSet`
+/// and `addAffineLoopDomain` on the inner loop fail.
 static void expectAffineMinMaxFailure(StringRef mlirStr) {
   MLIRContext context(MLIRContext::Threading::DISABLED);
   SmallVector<Operation *, 4> loops;
   OwningOpRef<ModuleOp> module = parseAffineLoops(context, mlirStr, loops);
   ASSERT_TRUE(module);
   ASSERT_EQ(loops.size(), 2u);
-  affine::FlatAffineValueConstraints domain;
-  EXPECT_TRUE(failed(affine::getIndexSet(loops, &domain)));
+
+  affine::FlatAffineValueConstraints flatDomain;
+  EXPECT_TRUE(failed(affine::getIndexSet(loops, &flatDomain)));
+
+  SmallVector<Value, 4> ivs;
+  affine::extractInductionVars(loops, ivs);
+  affine::FlatAffineValueConstraints domain(ivs.size(), /*numSymbols=*/0,
+                                            /*numLocals=*/0, ivs);
+  ASSERT_TRUE(succeeded(affine::addAffineLoopDomain(domain, loops[0])));
+  EXPECT_TRUE(failed(affine::addAffineLoopDomain(domain, loops[1])));
 }
 
 TEST(IntegerPolyhedronTest, affineMinMaxConjunctiveAndNegativeCoeff) {

@@ -32,31 +32,13 @@ static PresburgerSpace getVisibleSpace(const IntegerRelation &rel) {
   return rel.getSpace().getSpaceWithoutLocals();
 }
 
-/// Builds a `PresburgerSet` representing the iteration domain of `ops`,
-/// falling back to piecewise min/max expansion when single-polyhedron analysis
-/// cannot represent non-convex bounds.
+/// Build the domain from SSA definitions, splitting only when necessary.
 LogicalResult mlir::affine::getIndexSet(MutableArrayRef<Operation *> ops,
                                         PresburgerSet &domain) {
-  FlatAffineValueConstraints singleDomain;
-  if (succeeded(getIndexSet(ops, &singleDomain))) {
-    if (!singleDomain.getSpace().isUsingIds())
-      singleDomain.resetIds();
-    domain = singleDomain.isIntegerEmpty()
-                 ? PresburgerSet::getEmpty(getVisibleSpace(singleDomain))
-                 : PresburgerSet(singleDomain);
-    return success();
-  }
-
   FailureOr<AffineValueAnalysis> analysis =
       AffineValueAnalysis::createForOps(ops);
   if (failed(analysis))
     return failure();
-
-  // Fail conservatively if no min/max definition was needed, since
-  // single-domain analysis failed for another reason.
-  if (analysis->getNumMinMaxDefs() == 0)
-    return failure();
-
   return analysis->buildDomainSet(domain);
 }
 
@@ -120,9 +102,10 @@ LogicalResult MemRefAccess::getAccessRelation(PresburgerRelation &rel) const {
   if (failed(analysis->buildAccessRelation(accessValueMap, candidate)))
     return failure();
 
-  // Fail conservatively if no min/max definition was registered, since
-  // single-relation analysis failed for another reason.
-  if (analysis->getNumMinMaxDefs() == 0)
+  // Fail conservatively if no min/max definition was encountered (including
+  // polarity-eliminated loop bounds), since single-relation analysis failed
+  // for another reason.
+  if (!analysis->hasProcessedMinMax())
     return failure();
 
   rel = std::move(candidate);
